@@ -1,0 +1,73 @@
+/// Sequential KV specification for `verify.Spec.try_linearizable` (Wing-Gong + Lowe WGL).
+/// Exploits P-compositionality (`Call.key`): each key is checked independently as an `Option<u16>`.
+namespace bsim.raft
+
+/// One completed or indeterminate KV client operation (action + observed answer).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum KvOp {
+    Put { val: u16 },
+    Get { out: Option<u16> },
+    Cas { expected: Option<u16>, new_val: u16, ok: bool },
+}
+
+/// Sequential specification of a single linearizable key-value register starting at `.None`.
+@derive(Copy)
+pub struct KvModel {}
+
+impl verify.Model<Option<u16>, KvOp> for KvModel {
+    fn init(_m: Self, mut out: Vec<Option<u16>>) {
+        out.push(.None)
+    }
+
+    fn actions(_m: Self, s: Option<u16>, mut out: Vec<KvOp>) {
+        out.push(KvOp.Get { out: s })
+        out.push(KvOp.Put { val: 1u16 })
+    }
+
+    fn step(_m: Self, s: Option<u16>, a: KvOp) -> Option<Option<u16>> {
+        match a {
+            .Put { val } => .Some(.Some(val)),
+            .Get { out } => if s == out { .Some(s) } else { .None },
+            .Cas { expected, new_val, ok } => {
+                if ok {
+                    if s == expected { .Some(.Some(new_val)) } else { .None }
+                } else {
+                    if s != expected { .Some(s) } else { .None }
+                }
+            },
+        }
+    }
+}
+
+impl verify.Named<KvOp> for KvModel {
+    fn action_name(_m: Self, a: KvOp) -> str {
+        match a {
+            .Put { val } => "put(${val})",
+            .Get { out } => match out {
+                .Some(v) => "get()->${v}",
+                .None => "get()->none",
+            },
+            .Cas { expected, new_val, ok } => {
+                let exp = match expected { .Some(v) => "${v}", .None => "none" }
+                "cas(${exp}->${new_val})->${ok}"
+            },
+        }
+    }
+}
+
+/// Runs `verify.Spec.try_linearizable` on a collected KV history.
+/// Pass `shrink_replays: 0` inside outer `verify.simulate_with` trials to avoid nested shrinking,
+/// and `shrink_replays: 512` when rendering final counterexample reports.
+pub fn check_kv_linearizable(
+    suite: str,
+    move calls: Vec<verify.Call<KvOp>>,
+    max_configs: u64,
+    shrink_replays: u64,
+) -> verify.Proof<verify.Call<KvOp>> {
+    let sp = verify.spec<KvModel, Option<u16>, KvOp>(KvModel {})
+    sp.try_linearizable(move calls, .{
+        name: suite.clone(),
+        max_configs,
+        shrink_replays,
+    })
+}

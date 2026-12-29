@@ -1,0 +1,325 @@
+/// Online O(N) Raft safety oracle checking all 4 Raft paper Figure 3 invariants on every step:
+/// 1. Election Safety, 2. Log Matching (via O(1) incremental prefix hash),
+/// 3. Leader Completeness, 4. State Machine Safety (including monotonic `last_applied`).
+namespace bsim.raft
+
+/// Replicated state-machine command stored inside a Raft log entry.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub enum Cmd {
+    NoOp,
+    Put { key: u16, val: u16 },
+    Cas { key: u16, expected: Option<u16>, new_val: u16 },
+}
+
+/// One replicated Raft log entry carrying an incremental prefix hash for O(1) Log Matching checks.
+@derive(Copy, Eq, Show)
+pub struct LogEntry {
+    pub index: u64,
+    pub term: u64,
+    pub cmd: Cmd,
+    pub prefix_hash: u64,
+}
+
+/// Incremental FNV-1a 64-bit log prefix hash combining `(prev_hash, index, term, cmd)`.
+@overflow(wrap)
+pub fn hash_log_step(prev_hash: u64, index: u64, term: u64, cmd: Cmd) -> u64 {
+    let h = (prev_hash ^ index) * 0x0000_0100_0000_01b3u64
+    let h2 = (h ^ term) * 0x0000_0100_0000_01b3u64
+    let (tag, k, a, b): (u64, u64, u64, u64) = match cmd {
+        .NoOp => (0u64, 0u64, 0u64, 0u64),
+        .Put { key, val } => (1u64, key.to_u64(), val.to_u64(), 0u64),
+        .Cas { key, expected, new_val } => {
+            let exp_enc = match expected { .Some(v) => v.to_u64() + 1u64, .None => 0u64 }
+            (2u64, key.to_u64(), exp_enc, new_val.to_u64())
+        },
+    }
+    let h3 = (h2 ^ tag) * 0x0000_0100_0000_01b3u64
+    let h4 = (h3 ^ k) * 0x0000_0100_0000_01b3u64
+    let h5 = (h4 ^ a) * 0x0000_0100_0000_01b3u64
+    (h5 ^ b) * 0x0000_0100_0000_01b3u64
+}
+
+/// Composite key `(index, term)` for O(1) Log Matching verification.
+@derive(Copy, Eq, Ord, Hash)
+priv struct LogPosKey {
+    priv index: u64,
+    priv term: u64,
+}
+
+/// First observed committed `(term, commit_term, prefix_hash, cmd)` at a log index.
+@derive(Copy, Eq)
+priv struct CommittedRecord {
+    priv term: u64,
+    priv commit_term: u64,
+    priv prefix_hash: u64,
+    priv cmd: Cmd,
+}
+
+/// Read-only snapshot of one alive node inspected by `Oracle.check_node`.
+@derive(Copy)
+pub struct NodeAudit {
+    pub id: bsim.NodeId,
+    pub term: u64,
+    pub is_leader: bool,
+    pub snapshot_index: u64,
+    pub snapshot_term: u64,
+    pub snapshot_hash: u64,
+    pub commit_index: u64,
+    pub last_applied: u64,
+}
+
+/// Global online safety oracle maintained across all simulation steps.
+pub struct Oracle {
+    priv leader_by_term: std.Map<u64, bsim.NodeId>,
+    priv prefix_by_pos: std.Map<LogPosKey, u64>,
+    priv committed: std.Map<u64, CommittedRecord>,
+    priv committed_indices: Vec<u64>,
+    priv applied: std.Map<u64, Cmd>,
+    priv prev_applied: Vec<u64>,
+}
+
+/// Initializes an empty `Oracle` for `node_count` servers.
+pub fn Oracle.new(node_count: u64) -> Oracle {
+    let prev_applied: Vec<u64> = Vec.with_capacity<u64>(node_count)
+    for _ in 0..node_count {
+        prev_applied.push(0u64)
+    }
+    Oracle {
+        leader_by_term: std.Map.new<u64, bsim.NodeId>(),
+        prefix_by_pos: std.Map.new<LogPosKey, u64>(),
+        committed: std.Map.new<u64, CommittedRecord>(),
+        committed_indices: [],
+        applied: std.Map.new<u64, Cmd>(),
+        prev_applied,
+    }
+}
+
+/// Resets a node's volatile `prev_applied` watermark to its durable `snapshot_index` on reboot.
+/// Raft Figure 2 defines `lastApplied` as volatile state replayed from `snapshot_index` after crash;
+/// the global `applied` map still enforces State Machine Safety across incarnations.
+pub fn Oracle.on_node_reboot(mut o: Oracle, node: bsim.NodeId, snapshot_index: u64) {
+    let idx = node.raw.to_u64()
+    if idx < o.prev_applied.len() {
+        o.prev_applied[idx] = snapshot_index
+    }
+}
+
+/// Records one newly committed log entry (captured before snapshot compaction can trim it).
+pub fn Oracle.observe_committed(
+    mut o: Oracle,
+    index: u64,
+    term: u64,
+    commit_term: u64,
+    prefix_hash: u64,
+    cmd: Cmd,
+) -> Option<verify.Check> {
+    if o.committed.get_view(index) is .Some(rec) {
+        if rec.term != term || rec.cmd != cmd || rec.prefix_hash != prefix_hash {
+            return .Some(verify.Check.fail(
+                "raft",
+                .Custom("leader_completeness"),
+                "committed entry diverged at index=${index}: was term ${rec.term}, now term ${term}",
+            ))
+        }
+    } else {
+        o.committed.insert(index, CommittedRecord { term, commit_term, prefix_hash, cmd })
+        o.committed_indices.push(index)
+    }
+    .None
+}
+
+/// Records one applied entry and checks State Machine Safety + strictly increasing `last_applied`.
+pub fn Oracle.observe_applied(mut o: Oracle, node: bsim.NodeId, index: u64, cmd: Cmd) -> Option<verify.Check> {
+    let idx = node.raw.to_u64()
+    if idx < o.prev_applied.len() {
+        if index <= o.prev_applied[idx] {
+            return .Some(verify.Check.fail(
+                "raft",
+                .Custom("state_machine_safety"),
+                "node ${node.raw} applied index non-increasing: ${index} <= ${o.prev_applied[idx]}",
+            ))
+        }
+        o.prev_applied[idx] = index
+    }
+    if o.applied.get_view(index) is .Some(prev_cmd) {
+        if prev_cmd != cmd {
+            return .Some(verify.Check.fail(
+                "raft",
+                .Custom("state_machine_safety"),
+                "divergent command applied at index ${index} on node ${node.raw}",
+            ))
+        }
+    } else {
+        o.applied.insert(index, cmd)
+    }
+    .None
+}
+
+/// Verifies Election Safety, Log Matching, Leader Completeness, and non-regressing `last_applied`.
+pub fn Oracle.check_node(mut o: Oracle, audit: NodeAudit, log: [LogEntry]) -> Option<verify.Check> {
+    let n_idx = audit.id.raw.to_u64()
+
+    // 1. State Machine Safety: `snapshot_index <= last_applied <= commit_index <= last_idx` and never regresses.
+    let last_idx = if log.len() > 0u64 { log[log.len() - 1u64].index } else { audit.snapshot_index }
+    if audit.last_applied < audit.snapshot_index
+        || audit.last_applied > audit.commit_index
+        || audit.commit_index > last_idx
+        || (audit.snapshot_index == 0u64 && audit.snapshot_term != 0u64) {
+        return .Some(verify.Check.fail(
+            "raft",
+            .Custom("state_machine_safety"),
+            "node ${audit.id.raw} watermark invariant broken: snap=(${audit.snapshot_index},${audit.snapshot_term}), applied=${audit.last_applied}, commit=${audit.commit_index}, last=${last_idx}",
+        ))
+    }
+    if n_idx < o.prev_applied.len() {
+        if audit.last_applied < o.prev_applied[n_idx] {
+            return .Some(verify.Check.fail(
+                "raft",
+                .Custom("state_machine_safety"),
+                "node ${audit.id.raw} last_applied regressed from ${o.prev_applied[n_idx]} to ${audit.last_applied}",
+            ))
+        }
+        o.prev_applied[n_idx] = audit.last_applied
+    }
+
+    // 2. Election Safety: at most one leader per term across the entire run (including crashes).
+    if audit.is_leader {
+        if o.leader_by_term.get_view(audit.term) is .Some(prev) {
+            if prev != audit.id {
+                return .Some(verify.Check.fail(
+                    "raft",
+                    .Custom("election_safety"),
+                    "split-brain in term ${audit.term}: nodes ${prev.raw} and ${audit.id.raw} both led",
+                ))
+            }
+        } else {
+            o.leader_by_term.insert(audit.term, audit.id)
+        }
+    }
+
+    // 3. Log Matching: verify internal index contiguity, term monotonicity, and recomputed `prefix_hash`
+    //    chain from `snapshot_hash`, then verify cross-node hash equality at every `(index, term)`.
+    if audit.snapshot_index > 0u64 {
+        let sk = LogPosKey { index: audit.snapshot_index, term: audit.snapshot_term }
+        if o.prefix_by_pos.get_view(sk) is .Some(h) {
+            if h != audit.snapshot_hash {
+                return .Some(verify.Check.fail(
+                    "raft",
+                    .Custom("log_matching"),
+                    "snapshot prefix hash diverged at index=${audit.snapshot_index} term=${audit.snapshot_term}",
+                ))
+            }
+        } else {
+            o.prefix_by_pos.insert(sk, audit.snapshot_hash)
+        }
+    }
+    let expect_idx = audit.snapshot_index + 1u64
+    let expect_hash = audit.snapshot_hash
+    let prev_term = audit.snapshot_term
+    for e in log {
+        if e.index != expect_idx {
+            return .Some(verify.Check.fail(
+                "raft",
+                .Custom("log_matching"),
+                "non-contiguous log index on node ${audit.id.raw}: expected ${expect_idx}, got ${e.index}",
+            ))
+        }
+        if e.term < prev_term {
+            return .Some(verify.Check.fail(
+                "raft",
+                .Custom("log_matching"),
+                "non-monotonic log term on node ${audit.id.raw} at index=${e.index}: ${e.term} < ${prev_term}",
+            ))
+        }
+        let calc_h = hash_log_step(expect_hash, e.index, e.term, e.cmd)
+        if e.prefix_hash != calc_h {
+            return .Some(verify.Check.fail(
+                "raft",
+                .Custom("log_matching"),
+                "broken prefix_hash chain at index=${e.index} on node ${audit.id.raw}",
+            ))
+        }
+        expect_idx += 1u64
+        expect_hash = calc_h
+        prev_term = e.term
+
+        let key = LogPosKey { index: e.index, term: e.term }
+        if o.prefix_by_pos.get_view(key) is .Some(prev_h) {
+            if prev_h != e.prefix_hash {
+                return .Some(verify.Check.fail(
+                    "raft",
+                    .Custom("log_matching"),
+                    "log mismatch at index=${e.index} term=${e.term} on node ${audit.id.raw}",
+                ))
+            }
+        } else {
+            o.prefix_by_pos.insert(key, e.prefix_hash)
+        }
+
+        if e.index <= audit.commit_index {
+            if o.observe_committed(e.index, e.term, audit.term, e.prefix_hash, e.cmd) is .Some(chk) {
+                return .Some(chk)
+            }
+        }
+    }
+
+    // 3b. Snapshot Completeness & Safety: any snapshot (on leader or follower) must correspond
+    //     to a committed entry with matching term and prefix hash. Runs AFTER the intra-node
+    //     log_matching loop above so corrupted logs still report `log_matching` first.
+    if audit.snapshot_index > 0u64 {
+        let kind_name = if audit.is_leader { "leader_completeness" } else { "state_machine_safety" }
+        let role_name = if audit.is_leader { "leader" } else { "follower" }
+        if o.committed.get_view(audit.snapshot_index) is .Some(srec) {
+            if audit.snapshot_term != srec.term || audit.snapshot_hash != srec.prefix_hash {
+                return .Some(verify.Check.fail(
+                    "raft",
+                    .Custom(kind_name),
+                    "${role_name} ${audit.id.raw} (term ${audit.term}) snapshot diverged at committed index ${audit.snapshot_index}",
+                ))
+            }
+        } else {
+            return .Some(verify.Check.fail(
+                "raft",
+                .Custom(kind_name),
+                "${role_name} ${audit.id.raw} (term ${audit.term}) holds uncommitted snapshot_index ${audit.snapshot_index}",
+            ))
+        }
+    }
+
+    // 4. Leader Completeness (Raft Figure 3): if an entry is committed in `commit_term`,
+    // it must be present in the log (or snapshot prefix) of every leader for all terms
+    // `audit.term >= commit_term`. Deposed leaders from strictly older terms are exempt.
+    if audit.is_leader {
+        for c_idx in o.committed_indices {
+            if o.committed.get_view(c_idx) is .Some(rec) && audit.term >= rec.commit_term && audit.term >= rec.term {
+                if last_idx < c_idx {
+                    return .Some(verify.Check.fail(
+                        "raft",
+                        .Custom("leader_completeness"),
+                        "leader ${audit.id.raw} (term ${audit.term}) missing committed index ${c_idx} (committed in term ${rec.commit_term}, last=${last_idx})",
+                    ))
+                }
+                if c_idx > audit.snapshot_index {
+                    let off = c_idx - audit.snapshot_index - 1u64
+                    if off >= log.len() || log[off].term != rec.term || log[off].cmd != rec.cmd || log[off].prefix_hash != rec.prefix_hash {
+                        return .Some(verify.Check.fail(
+                            "raft",
+                            .Custom("leader_completeness"),
+                            "leader ${audit.id.raw} (term ${audit.term}) diverged from committed index ${c_idx} (committed in term ${rec.commit_term})",
+                        ))
+                    }
+                } else if c_idx == audit.snapshot_index {
+                    if audit.snapshot_term != rec.term || audit.snapshot_hash != rec.prefix_hash {
+                        return .Some(verify.Check.fail(
+                            "raft",
+                            .Custom("leader_completeness"),
+                            "leader ${audit.id.raw} (term ${audit.term}) snapshot mismatched committed index ${c_idx}",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    .None
+}

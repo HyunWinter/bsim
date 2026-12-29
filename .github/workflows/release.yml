@@ -1,0 +1,184 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: linux-x86_64
+          - os: macos-latest
+            target: macos-arm64
+          - os: windows-latest
+            target: windows-x86_64
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native linker prerequisites (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            EXPECTED="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+          else
+            ARCH="$(uname -m)"
+            if [ "${ARCH}" != "arm64" ]; then
+              echo "Unsupported macOS architecture: expected arm64, got ${ARCH}"
+              exit 1
+            fi
+            ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+            EXPECTED="d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+          fi
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          mkdir -p "$HOME/.blood-bin"
+          curl -fsSL "${BASE_URL}/${ASSET}" -o "/tmp/${ASSET}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL="$(sha256sum "/tmp/${ASSET}" | awk '{ print $1 }')"
+          else
+            ACTUAL="$(shasum -a 256 "/tmp/${ASSET}" | awk '{ print $1 }')"
+          fi
+          if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+            echo "SHA256 mismatch for ${ASSET}: expected ${EXPECTED}, got ${ACTUAL}"
+            exit 1
+          fi
+          tar -xzf "/tmp/${ASSET}" -C "$HOME/.blood-bin"
+          BLOOD_BIN="$(find "$HOME/.blood-bin" -name blood -type f -perm -u+x -print -quit)"
+          if [ -z "${BLOOD_BIN}" ]; then
+            echo "blood binary not found after extracting ${ASSET}"
+            exit 1
+          fi
+          echo "$(dirname "${BLOOD_BIN}")" >> "$GITHUB_PATH"
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} and verify LLVM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asset = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $expected = "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"
+          $baseUrl = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION"
+          $dest = "$env:USERPROFILE\.blood-bin"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile "$env:TEMP\$asset"
+          $actual = (Get-FileHash -Algorithm SHA256 "$env:TEMP\$asset").Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA256 mismatch for ${asset}: expected $expected, got $actual" }
+          Expand-Archive -Path "$env:TEMP\$asset" -DestinationPath $dest -Force
+          $binDir = (Get-ChildItem -Path $dest -Recurse -Filter 'blood.exe' | Select-Object -First 1).DirectoryName
+          if (-not $binDir) { throw "blood.exe not found after extracting $asset" }
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          if (Test-Path 'C:\Program Files\LLVM\bin') {
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue) -or -not (Get-Command lld-link.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install llvm failed with exit code $LASTEXITCODE" }
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          }
+
+      - name: Verify, build release CLI, and package
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          blood check
+          blood lint
+          blood lint --dead
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+
+          (cd bsim-cli && blood build --release -o bsim)
+          CLI="./bsim-cli/bsim"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            CLI="./bsim-cli/bsim.exe"
+          fi
+
+          TAG="${GITHUB_REF_NAME}"
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            EXPECTED_VER="${TAG#v}"
+            "${CLI}" --version | grep -q "^${EXPECTED_VER}"
+          else
+            TAG="dev-${GITHUB_SHA::7}"
+          fi
+          "${CLI}" --version
+          "${CLI}" mutants --seed 1 --trials 300
+
+          STAGE="dist/bsim-${TAG}-${TARGET}"
+          mkdir -p "${STAGE}"
+          cp "${CLI}" LICENSE README.md "${STAGE}/"
+
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            ARCHIVE="bsim-${TAG}-${TARGET}.zip"
+            pwsh -NoProfile -Command "Compress-Archive -Path '${STAGE}' -DestinationPath 'dist/${ARCHIVE}' -Force"
+          else
+            ARCHIVE="bsim-${TAG}-${TARGET}.tar.gz"
+            tar -C dist -czf "dist/${ARCHIVE}" "bsim-${TAG}-${TARGET}"
+          fi
+
+      - name: Upload release archive
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release archives
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd release-assets
+          sha256sum bsim-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" bsim-* SHA256SUMS.txt --repo "${GITHUB_REPOSITORY}" --clobber
+          else
+            gh release create "${TAG}" bsim-* SHA256SUMS.txt \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "bsim ${TAG}" \
+              --generate-notes
+          fi

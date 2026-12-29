@@ -1,0 +1,41 @@
+/// Zero-allocation `@budget(max_heap_allocs: 0)` contracts on warm simulation hot paths.
+namespace bsim
+
+@budget(max_heap_allocs: 0)
+priv fn budget_partition_and_clock(mut pm: PartitionMatrix, mut clk: NodeClockState) -> u64 {
+    let blocked = pm.toggle(NodeId { raw: 0u16 }, NodeId { raw: 1u16 }, false)
+    let check = pm.is_blocked(NodeId { raw: 0u16 }, NodeId { raw: 1u16 })
+    clk.set_drift(10_000_000u64, 250i32)
+    let mono = clk.mono_at(20_000_000u64)
+    if blocked && check { mono } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_queue_timer_roundtrip(mut q: EventQueue) -> u64 {
+    let ok = q.push(15_000_000u64, PRIORITY_TIMER, .TimerFire {
+        node: NodeId { raw: 0u16 },
+        timer_id: TimerId { raw: 1u64 },
+        kind: 2u16,
+        incarnation: 0u64,
+    })
+    let popped = q.pop()
+    if ok && popped is .Some(ev) { ev.key.deliver_at_ns } else { 0u64 }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn budget_digest_header(mut d: RunDigest) -> u64 {
+    d.record(1u64, 5_000_000u64, DIGEST_TIMER_FIRE, 0u16, 0u16, 1u16, 42u64, [])
+    d.event_count
+}
+
+test "warm hot-path operations allocate zero heap memory" {
+    let pm = PartitionMatrix.new(8u64)
+    let clk = NodeClockState {}
+    assert budget_partition_and_clock(mut pm, mut clk) > 20_000_000u64
+
+    let q = EventQueue.with_capacity(16u64)
+    assert budget_queue_timer_roundtrip(mut q) == 15_000_000u64
+
+    let d = RunDigest.new()
+    assert budget_digest_header(mut d) == 1u64
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "bsim.raft"
+    version: "0.1.0"
+    caps: []
+    test_caps: []
+    deps: [
+        Dep { name: "bsim", source: .Path { path: "../bsim-core" }, caps: [] }
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

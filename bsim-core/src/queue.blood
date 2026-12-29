@@ -1,0 +1,161 @@
+/// Bounded deterministic discrete-event priority queue over `std.BinaryHeap<std.Reverse<ScheduledEvent>>`.
+/// Tracks `in_flight_msgs` and `in_flight_timers` independently (each capped at `max_in_flight`) so
+/// pending timers never starve network messages, while `NodeReboot` events are never dropped.
+namespace bsim
+
+/// Default upper bound on queued network messages (and independently on queued timers).
+pub const DEFAULT_MAX_IN_FLIGHT: u64 = 4096u64
+
+/// Min-heap ordered strictly by `EventKey { deliver_at_ns, priority, seq }`.
+pub struct EventQueue {
+    priv heap: std.BinaryHeap<std.Reverse<ScheduledEvent>>,
+    priv max_in_flight: u64,
+    priv in_flight_msgs: u64,
+    priv in_flight_timers: u64,
+    priv next_seq: u64,
+    pub dropped_overflow: u64,
+}
+
+/// Allocates a pre-reserved event queue capped at `max_in_flight` messages and `max_in_flight` timers.
+pub fn EventQueue.with_capacity(max_in_flight: u64) -> EventQueue requires max_in_flight >= 1u64 {
+    let reserve = max_in_flight.saturating_mul(2u64).saturating_add(MAX_CLUSTER_NODES)
+    EventQueue {
+        heap: std.BinaryHeap.with_capacity<std.Reverse<ScheduledEvent>>(reserve),
+        max_in_flight,
+        in_flight_msgs: 0u64,
+        in_flight_timers: 0u64,
+        next_seq: 1u64,
+        dropped_overflow: 0u64,
+    }
+}
+
+/// Whether another `DeliverMsg` fits under `max_in_flight` without overflowing.
+pub fn EventQueue.can_push_msg(q: EventQueue) -> bool {
+    q.in_flight_msgs < q.max_in_flight
+}
+
+/// Whether another `TimerFire` fits under `max_in_flight` without overflowing.
+pub fn EventQueue.can_push_timer(q: EventQueue) -> bool {
+    q.in_flight_timers < q.max_in_flight
+}
+
+/// Records an overflow drop without allocating or constructing a throwaway event payload.
+pub fn EventQueue.record_overflow(mut q: EventQueue) {
+    q.dropped_overflow += 1u64
+}
+
+/// Evicts cancelled or pre-crash zombie timers from the heap in O(N) via Floyd heapify.
+/// Called on the cold path when `in_flight_timers >= max_in_flight` so zombie timers never starve live ones.
+pub fn EventQueue.prune_dead_timers(mut q: EventQueue, live_timers: std.Map<u64, u16>, incarnations: Vec<u64>) {
+    let empty = std.BinaryHeap.new<std.Reverse<ScheduledEvent>>()
+    let old_heap = std.mem.replace<std.BinaryHeap<std.Reverse<ScheduledEvent>>>(mut q.heap, move empty)
+    let items = std.BinaryHeap.into_vec<std.Reverse<ScheduledEvent>>(move old_heap)
+    let kept: Vec<std.Reverse<ScheduledEvent>> = Vec.with_capacity<std.Reverse<ScheduledEvent>>(items.len())
+    let new_msgs: u64 = 0u64
+    let new_timers: u64 = 0u64
+    for rev in move items {
+        let ev = rev.into_inner()
+        let keep = match ev.body {
+            .TimerFire { node, timer_id, incarnation, .. } => {
+                let idx = node.raw.to_u64()
+                let owner_ok = match live_timers.get_view(timer_id.raw) {
+                    .Some(owner) => owner == node.raw,
+                    .None => false,
+                }
+                owner_ok && idx < incarnations.len() && incarnation == incarnations[idx]
+            },
+            .DeliverMsg { .. } => true,
+            .NodeReboot { .. } => true,
+        }
+        if keep {
+            if ev.body is .DeliverMsg { .. } {
+                new_msgs += 1u64
+            } else if ev.body is .TimerFire { .. } {
+                new_timers += 1u64
+            }
+            kept.push(std.Reverse.new<ScheduledEvent>(move ev))
+        }
+    }
+    q.in_flight_msgs = new_msgs
+    q.in_flight_timers = new_timers
+    q.heap = std.BinaryHeap.from_vec<std.Reverse<ScheduledEvent>>(move kept)
+}
+
+/// Recomputes `deliver_at_ns` for all queued timers belonging to `node` after a mid-run clock drift change.
+/// Evicts timers whose rescheduled deadline becomes `std.u64.MAX` (stopped clock) and returns their `(timer_id, kind)`.
+pub fn EventQueue.reschedule_node_timers(mut q: EventQueue, node: NodeId, now_true_ns: u64, clk: NodeClockState) -> Vec<(TimerId, u16)> {
+    let dropped: Vec<(TimerId, u16)> = []
+    if q.in_flight_timers == 0u64 { return dropped }
+    let empty = std.BinaryHeap.new<std.Reverse<ScheduledEvent>>()
+    let old_heap = std.mem.replace<std.BinaryHeap<std.Reverse<ScheduledEvent>>>(mut q.heap, move empty)
+    let items = std.BinaryHeap.into_vec<std.Reverse<ScheduledEvent>>(move old_heap)
+    let updated: Vec<std.Reverse<ScheduledEvent>> = Vec.with_capacity<std.Reverse<ScheduledEvent>>(items.len())
+    for rev in move items {
+        let ev = rev.into_inner()
+        let keep = true
+        if ev.body is .TimerFire { node: tn, timer_id, kind, local_due_mono_ns, .. } && tn == node {
+            if local_due_mono_ns > 0u64 || ev.key.deliver_at_ns <= now_true_ns {
+                let next_due = clk.true_ns_for_mono_target(now_true_ns, local_due_mono_ns)
+                if next_due == std.u64.MAX {
+                    keep = false
+                    if q.in_flight_timers > 0u64 {
+                        q.in_flight_timers -= 1u64
+                    }
+                    dropped.push((timer_id, kind))
+                } else {
+                    ev.key.deliver_at_ns = next_due
+                }
+            }
+        }
+        if keep {
+            updated.push(std.Reverse.new<ScheduledEvent>(move ev))
+        }
+    }
+    q.heap = std.BinaryHeap.from_vec<std.Reverse<ScheduledEvent>>(move updated)
+    dropped
+}
+
+/// Schedules `body` at `(deliver_at_ns, priority)` with a fresh monotonic `seq`.
+/// Returns `false` and increments `dropped_overflow` if messages or timers exceed `max_in_flight`.
+/// `NodeReboot` events bypass the drop cap (at most one per crashed node) so crashed nodes never hang.
+pub fn EventQueue.push(mut q: EventQueue, deliver_at_ns: u64, priority: u8, move body: SimEventBody) -> bool {
+    let is_msg = body is .DeliverMsg { .. }
+    let is_timer = body is .TimerFire { .. }
+    if is_msg && q.in_flight_msgs >= q.max_in_flight {
+        q.dropped_overflow += 1u64
+        return false
+    }
+    if is_timer && q.in_flight_timers >= q.max_in_flight {
+        q.dropped_overflow += 1u64
+        return false
+    }
+    if is_msg {
+        q.in_flight_msgs += 1u64
+    } else if is_timer {
+        q.in_flight_timers += 1u64
+    }
+    let seq = q.next_seq
+    q.next_seq += 1u64
+    let ev = ScheduledEvent {
+        key: EventKey { deliver_at_ns, priority, seq },
+        body: move body,
+    }
+    q.heap.push(std.Reverse.new<ScheduledEvent>(move ev))
+    true
+}
+
+/// Pops the earliest event in total `EventKey` order and updates per-kind in-flight counts.
+pub fn EventQueue.pop(mut q: EventQueue) -> Option<ScheduledEvent> {
+    match q.heap.pop() {
+        .Some(rev) => {
+            let ev = rev.into_inner()
+            if ev.body is .DeliverMsg { .. } && q.in_flight_msgs > 0u64 {
+                q.in_flight_msgs -= 1u64
+            } else if ev.body is .TimerFire { .. } && q.in_flight_timers > 0u64 {
+                q.in_flight_timers -= 1u64
+            }
+            .Some(move ev)
+        },
+        .None => .None,
+    }
+}

@@ -1,0 +1,129 @@
+/// Per-node `std.sim.SimFs` multiplexer backing `std.sys.SimFs`.
+/// Stacking `provide { ClusterDisk(mux), std.sys.SimFs }` routes every standard `std.sys.Fs` call
+/// made by node `i` into `disks[i]` with zero re-implementation of POSIX filesystem semantics.
+namespace bsim
+
+/// Shared cluster disk table holding one isolated `std.sim.SimFs` per node.
+/// Slots use `Option<std.sim.SimFs>` so move-replace swaps perform zero allocations.
+pub struct ClusterDiskState {
+    pub active: u64 = 0u64,
+    pub disks: Vec<Option<std.sim.SimFs>>,
+}
+
+/// Creates `node_count` isolated simulated disks initialized with `faults`.
+pub fn ClusterDiskState.new(node_count: u64, faults: std.sim.SimFsFaults) -> ClusterDiskState {
+    let disks: Vec<Option<std.sim.SimFs>> = Vec.with_capacity<Option<std.sim.SimFs>>(node_count)
+    for _ in 0..node_count {
+        disks.push(.Some(std.sim.sim_fs(faults)))
+    }
+    ClusterDiskState { active: 0u64, disks }
+}
+
+/// Executes one `SimOp` on node `idx`'s isolated `SimFs` via zero-allocation `.None` swap.
+pub fn ClusterDiskState.run_on(mut st: ClusterDiskState, idx: u64, op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+    if idx >= st.disks.len() {
+        fail std.sys.io(.Invalid, "invalid cluster disk node index")
+    }
+    let slot = try {
+        std.Vec.replace<Option<std.sim.SimFs>>(mut st.disks, idx, .None)?
+    } catch {
+        std.NotFound { .. } => fail std.sys.io(.Invalid, "invalid cluster disk node index"),
+    }
+    let .Some(fs) = move slot else {
+        fail std.sys.io(.Invalid, "cluster disk slot unavailable")
+    }
+    let res: Result<std.sim.SimOut, std.sys.IoError> = try {
+        .Ok(std.sim.sim_fs_run(mut fs, op)?)
+    } catch {
+        e => .Err(e),
+    }
+    st.disks[idx] = .Some(move fs)
+    match move res {
+        .Ok(out) => out,
+        .Err(err) => fail err,
+    }
+}
+
+/// Triggers a deterministic power-loss crash on node `idx`'s disk only, driven by `seed`.
+pub fn ClusterDiskState.crash_seed(mut st: ClusterDiskState, idx: u64, seed: u64) {
+    if idx >= st.disks.len() { return }
+    let slot = try {
+        std.Vec.replace<Option<std.sim.SimFs>>(mut st.disks, idx, .None)?
+    } catch {
+        std.NotFound { .. } => return,
+    }
+    if move slot is .Some(fs) {
+        std.sim.sim_fs_crash(mut fs, seed)
+        st.disks[idx] = .Some(move fs)
+    }
+}
+
+/// Triggers a tape-driven power-loss crash on node `idx`'s disk only, so `ShrinkCursor` can shrink it.
+pub fn ClusterDiskState.crash_from_tape(mut st: ClusterDiskState, idx: u64, mut t: std.Tape) {
+    if idx >= st.disks.len() { return }
+    let slot = try {
+        std.Vec.replace<Option<std.sim.SimFs>>(mut st.disks, idx, .None)?
+    } catch {
+        std.NotFound { .. } => return,
+    }
+    if move slot is .Some(fs) {
+        std.sim.sim_fs_crash_from(mut fs, mut t)
+        st.disks[idx] = .Some(move fs)
+    }
+}
+
+/// Updates the fault policy on node `idx`'s disk only.
+pub fn ClusterDiskState.set_faults(mut st: ClusterDiskState, idx: u64, f: std.sim.SimFsFaults) {
+    if idx >= st.disks.len() { return }
+    let slot = try {
+        std.Vec.replace<Option<std.sim.SimFs>>(mut st.disks, idx, .None)?
+    } catch {
+        std.NotFound { .. } => return,
+    }
+    if move slot is .Some(fs) {
+        fs.faults = f
+        st.disks[idx] = .Some(move fs)
+    }
+}
+
+/// `std.sim.Disk` layer delegating every op to `disks[active]`.
+/// Mirrors `std.sim.SimDisk`'s mutex-guarded layer pattern (native execution); pure state ops
+/// live on `ClusterDiskState` directly. Provide alongside `std.sys.SimFs`.
+pub layer ClusterDisk(mux: std.sync.Mutex<ClusterDiskState>): std.sim.Disk {
+    fn run(op: std.sim.SimOp) -> std.sim.SimOut fails { std.sys.IoError } {
+        let got: Result<std.sim.SimOut, std.sys.IoError> = .Err(std.sys.io(.Invalid, ""))
+        mux.with(|mut st: ClusterDiskState| {
+            let i = st.active
+            got = try { .Ok(st.run_on(i, op)?) } catch { e => .Err(e) }
+        })
+        match move got {
+            .Ok(v) => v,
+            .Err(e) => fail e,
+        }
+    }
+    fn crash(seed: u64) {
+        mux.with(|mut st: ClusterDiskState| {
+            let i = st.active
+            st.crash_seed(i, seed)
+        })
+    }
+    fn crash_from(mut t: std.Tape) {
+        mux.with(|mut st: ClusterDiskState| {
+            let i = st.active
+            st.crash_from_tape(i, mut t)
+        })
+    }
+    fn faults(f: std.sim.SimFsFaults) {
+        mux.with(|mut st: ClusterDiskState| {
+            let i = st.active
+            st.set_faults(i, f)
+        })
+    }
+    fn faults_from(mut t: std.Tape, max_eio_op: u64, max_space: u64) {
+        let f = std.sim.sim_fs_faults_from(mut t, max_eio_op, max_space)
+        mux.with(|mut st: ClusterDiskState| {
+            let i = st.active
+            st.set_faults(i, f)
+        })
+    }
+}

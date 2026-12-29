@@ -1,0 +1,311 @@
+/// Offline single-file HTML/SVG timeline viewer generator (`caps: []`, zero external CDN).
+/// Renders node lanes, partition bands, causal message arrows, Porcupine-style client
+/// linearizability swimlanes with `frontier_ns`, and a vanilla JS click-to-inspect panel.
+namespace bsim
+
+/// Escapes HTML special characters so untrusted strings never break markup or inject scripts.
+priv fn escape_html(raw: str) -> str {
+    let out = ""
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let rep: Option<str> = if b == 38u8 {
+            .Some("&amp;")
+        } else if b == 60u8 {
+            .Some("&lt;")
+        } else if b == 62u8 {
+            .Some("&gt;")
+        } else if b == 34u8 {
+            .Some("&quot;")
+        } else if b == 39u8 {
+            .Some("&#39;")
+        } else {
+            .None
+        }
+        if rep is .Some(esc) {
+            if i > start {
+                let seg: view str = raw[start..i]
+                out.push(seg)
+            }
+            out.push(esc)
+            i += 1u64
+            start = i
+        } else {
+            i += 1u64
+        }
+    }
+    if start == 0u64 { return raw.clone() }
+    if start < raw.len() {
+        let tail: view str = raw[start..raw.len()]
+        out.push(tail)
+    }
+    out
+}
+
+/// Escapes embedded JSON for HTML5 `<script type="application/json">` so neither `</script>` nor
+/// `<!--<script` can trigger script-data-double-escaped state.
+priv fn escape_script_json(raw: str) -> str {
+    raw.replace("<", "\\u003c").replace(">", "\\u003e").replace("&", "\\u0026")
+}
+
+/// Truncates `raw` to at most `max_chars` UTF-8 code points, appending `"..."` if truncated.
+priv fn truncate_label(raw: str, max_chars: u64) -> str {
+    let chars: u64 = 0u64
+    let keep_chars = if max_chars > 3u64 { max_chars - 3u64 } else { max_chars }
+    let cut_at: u64 = raw.len()
+    let overflowed = false
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        if (b & 192u8) != 128u8 {
+            if chars == keep_chars {
+                cut_at = i
+            }
+            if chars == max_chars {
+                overflowed = true
+                break
+            }
+            chars += 1u64
+        }
+        i += 1u64
+    }
+    if !overflowed { return raw.clone() }
+    let prefix: view str = raw[0u64..cut_at]
+    let out = ""
+    out.push(prefix)
+    out.push("...")
+    out
+}
+
+/// Maps virtual timestamp `t_ns` into SVG X coordinates `[left_pad .. left_pad + span_px]`
+/// without overflowing even when `max_ns - min_ns` approaches `u64::MAX`.
+priv fn map_x(t_ns: u64, min_ns: u64, max_ns: u64, left_pad: u64, span_px: u64) -> u64 {
+    if max_ns <= min_ns || t_ns <= min_ns { return left_pad }
+    if t_ns >= max_ns { return left_pad + span_px }
+    let dt = t_ns - min_ns
+    let den = max_ns - min_ns
+    let scaled = if span_px == 0u64 {
+        0u64
+    } else if dt <= std.u64.MAX / span_px {
+        (dt * span_px) / den
+    } else {
+        let step = std.num.max<u64>(1u64, den / span_px)
+        dt / step
+    }
+    left_pad + std.num.min<u64>(span_px, scaled)
+}
+
+/// Renders `artifact` into a standalone offline HTML document.
+pub fn render_html_report(artifact: ReplayArtifact) -> str {
+    let has_time = false
+    let min_ns: u64 = 0u64
+    let max_ns: u64 = 0u64
+    let has_conflict = false
+    for ev in artifact.events {
+        if !has_time || ev.t_ns < min_ns { min_ns = ev.t_ns }
+        if !has_time || ev.t_ns > max_ns { max_ns = ev.t_ns }
+        if ev.deliver_at_ns > 0u64 && ev.deliver_at_ns < min_ns { min_ns = ev.deliver_at_ns }
+        if ev.deliver_at_ns > max_ns { max_ns = ev.deliver_at_ns }
+        has_time = true
+    }
+    for p in artifact.partitions {
+        if !has_time || p.start_ns < min_ns { min_ns = p.start_ns }
+        if !has_time || p.start_ns > max_ns { max_ns = p.start_ns }
+        if p.end_ns < min_ns { min_ns = p.end_ns }
+        if p.end_ns > max_ns { max_ns = p.end_ns }
+        has_time = true
+    }
+    for c in artifact.linear.calls {
+        if !has_time || c.invoke_ns < min_ns { min_ns = c.invoke_ns }
+        if !has_time || c.invoke_ns > max_ns { max_ns = c.invoke_ns }
+        if c.return_ns is .Some(rt) {
+            if rt < min_ns { min_ns = rt }
+            if rt > max_ns { max_ns = rt }
+        }
+        if c.conflict { has_conflict = true }
+        has_time = true
+    }
+    if !artifact.failure.id.is_empty() {
+        if !has_time || artifact.failure.at_ns < min_ns { min_ns = artifact.failure.at_ns }
+        if !has_time || artifact.failure.at_ns > max_ns { max_ns = artifact.failure.at_ns }
+        has_time = true
+    }
+    let show_frontier = artifact.linear.frontier_ns > 0u64 || has_conflict
+    if show_frontier {
+        if !has_time || artifact.linear.frontier_ns < min_ns { min_ns = artifact.linear.frontier_ns }
+        if !has_time || artifact.linear.frontier_ns > max_ns { max_ns = artifact.linear.frontier_ns }
+        has_time = true
+    }
+    if !has_time {
+        min_ns = 0u64
+        max_ns = 1_000_000u64
+    } else if max_ns <= min_ns {
+        if min_ns <= std.u64.MAX - 1_000_000u64 {
+            max_ns = min_ns + 1_000_000u64
+        } else {
+            max_ns = min_ns
+            min_ns = min_ns.saturating_sub(1_000_000u64)
+        }
+    }
+
+    let node_count = std.num.max<u64>(1u64, artifact.cluster.nodes.len())
+    let left_pad: u64 = 96u64
+    let span_px: u64 = 960u64
+    let svg_w: u64 = left_pad + span_px + 48u64
+    let lane_h: u64 = 52u64
+    let top_pad: u64 = 36u64
+    let node_svg_h: u64 = top_pad + node_count * lane_h + 24u64
+
+    let out = "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
+    out.push("<title>bsim report: ${escape_html(artifact.suite)}</title>\n<style>\n")
+    out.push("body{margin:0;background:#0d1117;color:#e6edf3;font:13px/1.5 ui-monospace,SFMono-Regular,Consolas,monospace;}\n")
+    out.push(".wrap{max-width:1180px;margin:0 auto;padding:18px;}\n")
+    out.push(".card{background:#161b22;border:1px solid #30363d;border-radius:8px;padding:14px;margin-bottom:14px;}\n")
+    out.push(".meta{display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:#8b949e;margin-top:6px;}\n")
+    out.push(".badge{background:#da3633;color:#fff;padding:2px 8px;border-radius:4px;font-weight:700;}\n")
+    out.push(".ok{background:#238636;}\n")
+    out.push("code.tok{display:block;background:#0d1117;border:1px solid #30363d;padding:8px;border-radius:4px;margin-top:8px;word-break:break-all;color:#79c0ff;}\n")
+    out.push("svg{width:100%;height:auto;background:#0d1117;border:1px solid #30363d;border-radius:6px;display:block;}\n")
+    out.push(".ev{cursor:pointer;}.ev:hover{opacity:0.8;}\n")
+    out.push("#inspector{min-height:92px;white-space:pre-wrap;font-size:12px;color:#c9d1d9;}\n")
+    out.push("h2{font-size:14px;margin:0 0 8px 0;color:#f0f6fc;}\n")
+    out.push("</style>\n</head>\n<body>\n<div class=\"wrap\">\n")
+
+    // Header summary card
+    let status_cls = if artifact.failure.id.is_empty() { "badge ok" } else { "badge" }
+    let status_lbl = if artifact.failure.id.is_empty() { "PASSED" } else { "VIOLATED" }
+    out.push("<div class=\"card\">\n")
+    out.push("<div><span class=\"${status_cls}\">${status_lbl}</span> <strong>${escape_html(artifact.suite)}</strong> (${escape_html(artifact.scenario)})</div>\n")
+    if !artifact.failure.detail.is_empty() {
+        out.push("<div style=\"margin-top:6px;color:#ffa198;\">${escape_html(artifact.failure.detail)}</div>\n")
+    }
+    out.push("<div class=\"meta\">")
+    out.push("<span>seed=${artifact.seed}</span>")
+    out.push("<span>mutant=${escape_html(artifact.cluster.mutant)}</span>")
+    out.push("<span>shrink=${artifact.shrink.draws_before}&rarr;${artifact.shrink.draws_after} draws (${artifact.shrink.replays} replays)</span>")
+    out.push("<span>digest=${escape_html(artifact.run_digest_blake3)}</span>")
+    out.push("</div>\n")
+    if !artifact.bt1_token.is_empty() {
+        out.push("<code class=\"tok\">${escape_html(artifact.bt1_token)}</code>\n")
+    }
+    out.push("</div>\n")
+
+    // Cluster timeline SVG
+    out.push("<div class=\"card\">\n<h2>Cluster Timeline (Nodes, Partitions, Messages, Crashes)</h2>\n")
+    out.push("<svg viewBox=\"0 0 ${svg_w} ${node_svg_h}\">\n")
+    out.push("<defs><marker id=\"arr\" viewBox=\"0 0 10 10\" refX=\"8\" refY=\"5\" markerWidth=\"6\" markerHeight=\"6\" orient=\"auto-start-reverse\"><path d=\"M 0 1 L 10 5 L 0 9 z\" fill=\"#58a6ff\"/></marker></defs>\n")
+
+    // Partition bands (clamped to valid node lanes, aligned inside lane with +4px padding)
+    for p in artifact.partitions {
+        let x1 = map_x(p.start_ns, min_ns, max_ns, left_pad, span_px)
+        let x2 = map_x(p.end_ns, min_ns, max_ns, left_pad, span_px)
+        let w_px = std.num.max<u64>(4u64, x2.saturating_sub(x1))
+        let lane_from = std.num.min<u64>(p.from.to_u64(), node_count - 1u64)
+        let y = top_pad + lane_from * lane_h + 4u64
+        let dash = if p.asymmetric { "2,2" } else { "5,3" }
+        let sym_lbl = if p.asymmetric { "(asym)" } else { "(sym)" }
+        out.push("<rect x=\"${x1}\" y=\"${y}\" width=\"${w_px}\" height=\"${lane_h - 8u64}\" fill=\"rgba(248,81,73,0.16)\" stroke=\"#f85149\" stroke-dasharray=\"${dash}\"><title>partition n${p.from}-&gt;n${p.to} ${sym_lbl}</title></rect>\n")
+    }
+
+    // Node lanes
+    for i in 0..node_count {
+        let y = top_pad + i * lane_h + lane_h / 2u64
+        let label = if i < artifact.cluster.nodes.len() { escape_html(artifact.cluster.nodes[i].name) } else { "n${i}" }
+        out.push("<text x=\"12\" y=\"${y + 4u64}\" fill=\"#c9d1d9\" font-size=\"12\">${label}</text>\n")
+        out.push("<line x1=\"${left_pad}\" y1=\"${y}\" x2=\"${left_pad + span_px}\" y2=\"${y}\" stroke=\"#30363d\" stroke-width=\"1.5\"/>\n")
+    }
+
+    // Events & causal message arrows
+    for idx in 0..artifact.events.len() {
+        let ev = artifact.events[idx]
+        let x1 = map_x(ev.t_ns, min_ns, max_ns, left_pad, span_px)
+        let y1 = top_pad + std.num.min<u64>(ev.from.to_u64(), node_count - 1u64) * lane_h + lane_h / 2u64
+        if ev.kind == "msg_send" {
+            let y2 = top_pad + std.num.min<u64>(ev.to.to_u64(), node_count - 1u64) * lane_h + lane_h / 2u64
+            if ev.fate == "dropped" || ev.fate == "partitioned" || ev.fate == "overflow" || ev.deliver_at_ns < ev.t_ns {
+                out.push("<circle class=\"ev\" data-idx=\"${idx}\" cx=\"${x1}\" cy=\"${y1}\" r=\"4\" fill=\"#f85149\"/>\n")
+            } else {
+                let x2 = map_x(ev.deliver_at_ns, min_ns, max_ns, left_pad, span_px)
+                let stroke = if ev.fate == "duplicated" { "#d29922" } else { "#58a6ff" }
+                if (ev.from == ev.to || y1 == y2) && x1 == x2 {
+                    out.push("<circle class=\"ev\" data-idx=\"${idx}\" cx=\"${x1}\" cy=\"${y1}\" r=\"4.5\" fill=\"${stroke}\" fill-opacity=\"0.35\" stroke=\"${stroke}\" stroke-width=\"1.6\"/>\n")
+                } else {
+                    out.push("<line class=\"ev\" data-idx=\"${idx}\" x1=\"${x1}\" y1=\"${y1}\" x2=\"${x2}\" y2=\"${y2}\" stroke=\"${stroke}\" stroke-width=\"1.4\" marker-end=\"url(#arr)\"/>\n")
+                }
+            }
+        } else if ev.kind == "partition" && ev.tag == "heal_all" {
+            out.push("<line class=\"ev\" data-idx=\"${idx}\" x1=\"${x1}\" y1=\"${top_pad}\" x2=\"${x1}\" y2=\"${node_svg_h - 16u64}\" stroke=\"#3fb950\" stroke-width=\"1.2\" stroke-dasharray=\"3,3\"/>\n")
+        } else if ev.kind == "disk_crash" {
+            out.push("<rect class=\"ev\" data-idx=\"${idx}\" x=\"${x1 - 4u64}\" y=\"${y1 - 8u64}\" width=\"8\" height=\"16\" fill=\"#f85149\"/>\n")
+        } else if ev.kind == "node_reboot" {
+            out.push("<circle class=\"ev\" data-idx=\"${idx}\" cx=\"${x1}\" cy=\"${y1}\" r=\"5\" fill=\"#3fb950\"/>\n")
+        } else {
+            out.push("<circle class=\"ev\" data-idx=\"${idx}\" cx=\"${x1}\" cy=\"${y1}\" r=\"3.5\" fill=\"#a371f7\"/>\n")
+        }
+    }
+
+    // Failure frontier marker
+    if !artifact.failure.id.is_empty() {
+        let fx = map_x(artifact.failure.at_ns, min_ns, max_ns, left_pad, span_px)
+        out.push("<line x1=\"${fx}\" y1=\"12\" x2=\"${fx}\" y2=\"${node_svg_h - 8u64}\" stroke=\"#f85149\" stroke-width=\"2\" stroke-dasharray=\"4,2\"/>\n")
+    }
+    out.push("</svg>\n</div>\n")
+
+    // Porcupine-style linearizability swimlane SVG (compact unique client lanes)
+    if artifact.linear.calls.len() > 0u64 {
+        let client_ids: Vec<u16> = []
+        let lane_by_client = std.Map.new<u16, u64>()
+        for c in artifact.linear.calls {
+            if lane_by_client.get_view(c.client) is .None {
+                let lane_idx = client_ids.len()
+                client_ids.push(c.client)
+                lane_by_client.insert(c.client, lane_idx)
+            }
+        }
+        let cli_lanes = client_ids.len()
+        let cli_h: u64 = 34u64
+        let lin_svg_h: u64 = 28u64 + cli_lanes * cli_h + 16u64
+        out.push("<div class=\"card\">\n<h2>Linearizability History (Client Swimlanes)</h2>\n")
+        out.push("<svg viewBox=\"0 0 ${svg_w} ${lin_svg_h}\">\n")
+        for lane_idx in 0..cli_lanes {
+            let y = 24u64 + lane_idx * cli_h + cli_h / 2u64
+            out.push("<text x=\"12\" y=\"${y + 4u64}\" fill=\"#8b949e\" font-size=\"11\">c${client_ids[lane_idx]}</text>\n")
+            out.push("<line x1=\"${left_pad}\" y1=\"${y}\" x2=\"${left_pad + span_px}\" y2=\"${y}\" stroke=\"#21262d\" stroke-width=\"1\"/>\n")
+        }
+        for c in artifact.linear.calls {
+            let x1 = map_x(c.invoke_ns, min_ns, max_ns, left_pad, span_px)
+            let end_t = match c.return_ns { .Some(rt) => rt, .None => max_ns }
+            let x2 = map_x(end_t, min_ns, max_ns, left_pad, span_px)
+            let bar_w = std.num.max<u64>(10u64, x2.saturating_sub(x1))
+            let lane_idx = lane_by_client.get_view(c.client) ?? 0u64
+            let y = 24u64 + lane_idx * cli_h + 5u64
+            let fill = if c.conflict { "#da3633" } else if c.return_ns is .None { "#9e6a03" } else { "#1f6feb" }
+            let dash = if c.return_ns is .None { " stroke-dasharray=\"4,2\"" } else { "" }
+            let op_lbl = escape_html(truncate_label(c.op, 40u64))
+            out.push("<rect x=\"${x1}\" y=\"${y}\" width=\"${bar_w}\" height=\"22\" rx=\"3\" fill=\"${fill}\" fill-opacity=\"0.35\" stroke=\"${fill}\"${dash}/>\n")
+            out.push("<text x=\"${x1 + 4u64}\" y=\"${y + 15u64}\" fill=\"#e6edf3\" font-size=\"10\">${op_lbl}</text>\n")
+        }
+        if show_frontier {
+            let fx = map_x(artifact.linear.frontier_ns, min_ns, max_ns, left_pad, span_px)
+            out.push("<line x1=\"${fx}\" y1=\"10\" x2=\"${fx}\" y2=\"${lin_svg_h - 6u64}\" stroke=\"#f85149\" stroke-width=\"2\" stroke-dasharray=\"4,2\"/>\n")
+        }
+        out.push("</svg>\n</div>\n")
+    }
+
+    // Inspector + embedded JSON payload
+    out.push("<div class=\"card\">\n<h2>Step Inspector (click any arrow or event marker)</h2>\n")
+    out.push("<div id=\"inspector\">Select an event on the timeline to inspect its fields.</div>\n</div>\n")
+    out.push("</div>\n<script id=\"bsim-data\" type=\"application/json\">")
+    // Escape `<`, `>`, `&` inside embedded JSON script tag so `</script>` and `<!--<script` cannot break out.
+    out.push(escape_script_json(encode_artifact(artifact)))
+    out.push("</script>\n<script>\n")
+    out.push("const data=JSON.parse(document.getElementById('bsim-data').textContent);\n")
+    out.push("const panel=document.getElementById('inspector');\n")
+    out.push("document.querySelectorAll('.ev').forEach(el=>el.addEventListener('click',()=>{\n")
+    out.push("  const ev=data.events[Number(el.dataset.idx)];\n")
+    out.push("  panel.textContent=JSON.stringify(ev,null,2);\n")
+    out.push("}));\n")
+    out.push("</script>\n</body>\n</html>\n")
+    out
+}

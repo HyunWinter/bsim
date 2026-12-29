@@ -1,0 +1,294 @@
+/// Scenario S3 verification: exhaustive `sim_fs_cut_sweep` + multi-crash simulation + M5–M7 `verify.all_break`.
+namespace bsim.wal
+
+/// `CutSweepTarget` testing atomic checkpoint replacement under every mutating edge cut.
+priv layer CheckpointSweep(mutants: Mutants): std.sim.CutSweepTarget needs { std.sim.Disk } {
+    fn setup() fails { std.sys.IoError } {
+        provide { std.sys.SimFs } {
+            let eng = Engine.open(mutants)?
+            defer eng.close()
+            let _ = eng.commit(TxBatch { key_a: 1u16, val_a: 42u16, key_b: 2u16, val_b: 42u16 })?
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        provide { std.sys.SimFs } {
+            let eng = Engine.open(mutants)?
+            defer eng.close()
+            eng.checkpoint()?
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        provide { std.sys.SimFs } {
+            let eng = Engine.open(mutants)?
+            defer eng.close()
+            eng.get(1u16) == 42u16 && eng.get(2u16) == 42u16
+        }
+    }
+}
+
+/// `CutSweepTarget` testing atomic replacement of an EXISTING checkpoint under every mutating edge cut.
+priv layer CheckpointReplaceSweep(mutants: Mutants): std.sim.CutSweepTarget needs { std.sim.Disk } {
+    fn setup() fails { std.sys.IoError } {
+        provide { std.sys.SimFs } {
+            let eng = Engine.open(mutants)?
+            defer eng.close()
+            let _ = eng.commit(TxBatch { key_a: 1u16, val_a: 10u16, key_b: 2u16, val_b: 10u16 })?
+            eng.checkpoint()?
+            let _ = eng.commit(TxBatch { key_a: 1u16, val_a: 42u16, key_b: 2u16, val_b: 42u16 })?
+        }
+    }
+    fn run() fails { std.sys.IoError } {
+        provide { std.sys.SimFs } {
+            let eng = Engine.open(mutants)?
+            defer eng.close()
+            eng.checkpoint()?
+        }
+    }
+    fn verify() -> bool fails { std.sys.IoError } {
+        provide { std.sys.SimFs } {
+            let eng = Engine.open(mutants)?
+            defer eng.close()
+            eng.get(1u16) == 42u16 && eng.get(2u16) == 42u16
+        }
+    }
+}
+
+priv fn run_checkpoint_sweep(disk_mux: std.sync.Mutex<bsim.ClusterDiskState>, mutants: Mutants) -> std.sim.CutSweep fails { std.sys.IoError } {
+    provide { bsim.ClusterDisk(disk_mux), CheckpointSweep(mutants) } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+}
+
+priv fn run_checkpoint_replace_sweep(disk_mux: std.sync.Mutex<bsim.ClusterDiskState>, mutants: Mutants) -> std.sim.CutSweep fails { std.sys.IoError } {
+    provide { bsim.ClusterDisk(disk_mux), CheckpointReplaceSweep(mutants) } {
+        std.sim.sim_fs_cut_sweep()?
+    }
+}
+
+test "healthy WAL checkpoint survives exhaustive sim_fs_cut_sweep across every mutating edge" {
+    let disk_mux = std.sync.Mutex.new<bsim.ClusterDiskState>(
+        bsim.ClusterDiskState.new(1u64, std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }),
+    )
+    defer { let _ = std.sync.Mutex.into_inner<bsim.ClusterDiskState>(move disk_mux) }
+
+    let sweep = run_checkpoint_sweep(disk_mux, Mutants.none())?
+    assert sweep.baseline()
+    assert sweep.edges() > 0u64
+    assert sweep.passed()
+
+    let replace_sweep = run_checkpoint_replace_sweep(disk_mux, Mutants.none())?
+    assert replace_sweep.baseline()
+    assert replace_sweep.edges() > 0u64
+    assert replace_sweep.passed()
+}
+
+test "M5 mutant (skip_dir_sync) fails exhaustive sim_fs_cut_sweep" {
+    let m5 = Mutants { skip_dir_sync: true }
+    let disk_mux = std.sync.Mutex.new<bsim.ClusterDiskState>(
+        bsim.ClusterDiskState.new(1u64, std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }),
+    )
+    defer { let _ = std.sync.Mutex.into_inner<bsim.ClusterDiskState>(move disk_mux) }
+
+    let sweep = run_checkpoint_sweep(disk_mux, m5)?
+    assert sweep.baseline()
+    assert !sweep.passed()
+}
+
+test "healthy WAL passes multi-crash campaign with subsector tears" {
+    let proof = run_campaign(
+        "wal_healthy",
+        Mutants.none(),
+        .{ seed: 1u64, trials: 20u64, max_steps: 20u64, shrink_replays: 64u64 },
+    )
+    proof.assert_ok()
+}
+
+test "M5, M6, M7 WAL mutants are all caught by verify.all_break mutation gate" {
+    let p_m5 = run_campaign(
+        "wal_m5",
+        Mutants { skip_dir_sync: true },
+        .{ seed: 1u64, trials: 60u64, max_steps: 20u64, shrink_replays: 64u64 },
+    )
+    let p_m6 = run_campaign(
+        "wal_m6",
+        Mutants { skip_crc_check: true },
+        .{ seed: 1u64, trials: 60u64, max_steps: 18u64, shrink_replays: 64u64 },
+    )
+    let p_m7 = run_campaign(
+        "wal_m7",
+        Mutants { retry_sync_after_eio: true },
+        .{ seed: 1u64, trials: 60u64, max_steps: 18u64, shrink_replays: 64u64 },
+    )
+
+    verify.assert_all_break([
+        verify.breaks("M5_skip_dir_sync", p_m5, op: .Some("wal"), kind: .Some(.Custom("durability"))),
+        verify.breaks("M6_skip_crc_check", p_m6, op: .Some("wal"), kind: .Some(.Custom("atomicity"))),
+        verify.breaks("M7_retry_sync_after_eio", p_m7, op: .Some("wal"), kind: .Some(.Custom("durability"))),
+    ])
+
+    // Verify strict bt1_ token replay and offline HTML report generation on the shrunk M5 witness.
+    if p_m5 is .Violated { witness: .Tape { witness: tw }, .. } && tw.origin is .Trial { token: .Some(tok), .. } {
+        let captured = capture_trace_from_token(Mutants { skip_dir_sync: true }, 20u64, tok)
+        assert captured is .Ok(art) && art.scenario == "wal" && bsim.render_html_report(art).contains("wal_m5")
+    } else {
+        assert false
+    }
+}
+
+priv fn verify_checkpoint_eio_at(disk_mux: std.sync.Mutex<bsim.ClusterDiskState>, eio_at: u64) -> bool fails { std.sys.IoError } {
+    provide { bsim.ClusterDisk(disk_mux), std.sys.SimFs } {
+        let hit = {
+            let eng = Engine.open(Mutants.none())?
+            defer eng.close()
+            let _ = eng.commit(TxBatch { key_a: 1u16, val_a: 5u16, key_b: 2u16, val_b: 1005u16 })?
+
+            disk_mux.with(|mut st: bsim.ClusterDiskState| {
+                st.set_faults(0u64, std.sim.SimFsFaults { eio_at, space: 0u64, drop_dirty_on_sync_eio: true, subsector_tear: true })
+            })
+            let r: Result<(), std.sys.IoError> = try { eng.checkpoint()?; .Ok(()) } catch { e => .Err(e) }
+            if r is .Err(_) {
+                // Engine MUST be fenced immediately so no subsequent commit can write past a 0-hole.
+                assert eng.fenced
+                let c_res: Result<u64, std.sys.IoError> = try { .Ok(eng.commit(TxBatch { key_a: 1u16, val_a: 6u16, key_b: 2u16, val_b: 1006u16 })?) } catch { e => .Err(e) }
+                assert c_res is .Err(_)
+                true
+            } else {
+                false
+            }
+        }
+
+        // Crash power-cut and reopen with clean recovery faults: committed value 5 MUST survive intact.
+        let zt = std.tape.zeros()
+        disk_mux.with(|mut st: bsim.ClusterDiskState| {
+            st.crash_from_tape(0u64, mut zt)
+            st.set_faults(0u64, std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        })
+        let recovered = Engine.open(Mutants.none())?
+        defer recovered.close()
+        assert recovered.get(1u16) == 5u16 && recovered.get(2u16) == 1005u16
+        hit
+    }
+}
+
+priv fn verify_corrupt_ckpt_fails_open(disk_mux: std.sync.Mutex<bsim.ClusterDiskState>) fails { std.sys.IoError } {
+    provide { bsim.ClusterDisk(disk_mux), std.sys.SimFs } {
+        let eng = Engine.open(Mutants.none())?
+        eng.close()
+        // 1. Truncated length checkpoint fails closed.
+        std.sys.Fs.write(CKPT_PATH, [0u8, 1u8, 2u8, 3u8])?
+        let corrupt_len: Result<Engine, std.sys.IoError> = try { .Ok(Engine.open(Mutants.none())?) } catch { e => .Err(e) }
+        match move corrupt_len {
+            .Ok(bad_eng) => { bad_eng.close(); assert false },
+            .Err(_) => (),
+        }
+        // 2. Full 24-byte checkpoint with valid magic but flipped payload bit (bad CRC32C) fails closed.
+        let bad_crc = encode_checkpoint(1u64, [1u16, 2u16, 3u16, 4u16])
+        bad_crc[16] = bad_crc[16] ^ 0xFFu8
+        std.sys.Fs.write(CKPT_PATH, bad_crc)?
+        let corrupt_crc: Result<Engine, std.sys.IoError> = try { .Ok(Engine.open(Mutants.none())?) } catch { e => .Err(e) }
+        match move corrupt_crc {
+            .Ok(bad_eng) => { bad_eng.close(); assert false },
+            .Err(_) => (),
+        }
+    }
+}
+
+test "WAL checkpoint EIO fences engine without 0-hole data loss and corrupt checkpoint fails open" {
+    // Exhaustively test EIO on every mutating op of `checkpoint()` including late `sync(wal_fd)` after `truncate(0)`.
+    let hit_count: u64 = 0u64
+    for op_i in 1u64..20u64 {
+        let disk_mux = std.sync.Mutex.new<bsim.ClusterDiskState>(
+            bsim.ClusterDiskState.new(1u64, std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }),
+        )
+        defer { let _ = std.sync.Mutex.into_inner<bsim.ClusterDiskState>(move disk_mux) }
+        if verify_checkpoint_eio_at(disk_mux, op_i)? {
+            hit_count += 1u64
+        }
+    }
+    assert hit_count >= 5u64
+
+    let corrupt_mux = std.sync.Mutex.new<bsim.ClusterDiskState>(
+        bsim.ClusterDiskState.new(1u64, std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }),
+    )
+    defer { let _ = std.sync.Mutex.into_inner<bsim.ClusterDiskState>(move corrupt_mux) }
+    verify_corrupt_ckpt_fails_open(corrupt_mux)?
+}
+
+test "WAL frame spans 512B sector boundary and CRC32C detects torn second sector" {
+    let frame = encode_wal_frame(7u64, TxBatch { key_a: 0u16, val_a: 11u16, key_b: 1u16, val_b: 11u16 })
+    assert frame.len() == WAL_FRAME_LEN
+    let s = frame.view_of()
+    assert load_u32_le(s, 0u64) == WAL_MAGIC
+    let stored_crc = load_u32_le(s, 4u64)
+    assert stored_crc == std.hash.crc32c(s[8u64..WAL_FRAME_LEN])
+    // key_a/val_a sit in sector 0 (bytes 16..20), key_b/val_b sit in sector 1 (bytes 520..524).
+    assert load_u16_le(s, 16u64) == 0u16 && load_u16_le(s, 18u64) == 11u16
+    assert load_u16_le(s, 520u64) == 1u16 && load_u16_le(s, 522u64) == 11u16
+
+    // Simulate a torn second sector (bytes 512..560 zeroed): CRC32C rejects the frame.
+    let torn = frame.clone()
+    for i in 512u64..WAL_FRAME_LEN {
+        torn[i] = 0u8
+    }
+    assert std.hash.crc32c(torn.view_of()[8u64..WAL_FRAME_LEN]) != stored_crc
+
+    // Checkpoint encoding also validates CRC32C over base_lsn + 4 KV slots.
+    let ckpt = encode_checkpoint(7u64, [11u16, 11u16, 0u16, 0u16])
+    assert ckpt.len() == CKPT_LEN
+    let cs = ckpt.view_of()
+    assert load_u32_le(cs, 0u64) == CKPT_MAGIC
+    assert load_u32_le(cs, 4u64) == std.hash.crc32c(cs[8u64..CKPT_LEN])
+}
+
+priv fn verify_short_write_fences_commit(disk_mux: std.sync.Mutex<bsim.ClusterDiskState>) fails { std.sys.IoError } {
+    provide { bsim.ClusterDisk(disk_mux), std.sys.SimFs } {
+        {
+            let eng = Engine.open(Mutants.none())?
+            defer eng.close()
+            let lsn1 = eng.commit(TxBatch { key_a: 1u16, val_a: 7u16, key_b: 2u16, val_b: 1007u16 })?
+            assert lsn1 == 1u64
+
+            // Trigger a short write on the next write op (write #2).
+            disk_mux.with(|mut st: bsim.ClusterDiskState| {
+                st.set_faults(0u64, std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, short_write_at: 2u64 })
+            })
+            let short_res: Result<u64, std.sys.IoError> = try {
+                .Ok(eng.commit(TxBatch { key_a: 1u16, val_a: 8u16, key_b: 2u16, val_b: 1008u16 })?)
+            } catch {
+                e => .Err(e),
+            }
+            assert short_res is .Err(_)
+            assert eng.fenced
+            assert eng.lsn == 1u64 && eng.get(1u16) == 7u16 && eng.get(2u16) == 1007u16
+
+            // Subsequent commit attempts MUST stay fenced even if faults clear.
+            disk_mux.with(|mut st: bsim.ClusterDiskState| {
+                st.set_faults(0u64, std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+            })
+            let fenced_res: Result<u64, std.sys.IoError> = try {
+                .Ok(eng.commit(TxBatch { key_a: 1u16, val_a: 9u16, key_b: 2u16, val_b: 1009u16 })?)
+            } catch {
+                e => .Err(e),
+            }
+            assert fenced_res is .Err(_)
+        }
+
+        // Power-cut and reopen cleanly: short tail frame is truncated and committed tx 1 survives.
+        let zt = std.tape.zeros()
+        disk_mux.with(|mut st: bsim.ClusterDiskState| {
+            st.crash_from_tape(0u64, mut zt)
+            st.set_faults(0u64, std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 })
+        })
+        let recovered = Engine.open(Mutants.none())?
+        defer recovered.close()
+        assert recovered.lsn == 1u64 && recovered.get(1u16) == 7u16 && recovered.get(2u16) == 1007u16
+    }
+}
+
+test "WAL commit fences cleanly on SimFs short_write_at fault and recovers prior commit" {
+    let disk_mux = std.sync.Mutex.new<bsim.ClusterDiskState>(
+        bsim.ClusterDiskState.new(1u64, std.sim.SimFsFaults { eio_at: 0u64, space: 0u64 }),
+    )
+    defer { let _ = std.sync.Mutex.into_inner<bsim.ClusterDiskState>(move disk_mux) }
+    verify_short_write_fences_commit(disk_mux)?
+}

@@ -1,0 +1,482 @@
+/// Scenario S1 tests: healthy Raft + ReadIndex + snapshot + linearizability, determinism,
+/// replay artifact capture, and fail-first mutation gates (`verify.all_break`).
+namespace bsim.raft
+
+test "healthy 3-node Raft and 5-node Figure 8 satisfy 4 safety invariants, reachability, and KV linearizability" {
+    let proof = run_campaign(
+        "raft_healthy_3n",
+        3u64,
+        Mutants.none(),
+        .{ seed: 1u64, trials: 30u64, max_steps: 60u64, shrink_replays: 64u64 },
+    )
+    proof.assert_ok()
+
+    let fig8 = run_figure8_campaign(
+        "raft_healthy_fig8_5n",
+        Mutants.none(),
+        .{ seed: 1u64, trials: 16u64, max_steps: 40u64, shrink_replays: 32u64 },
+    )
+    fig8.assert_ok()
+}
+
+test "identical Raft simulation seed produces bit-identical BLAKE3 RunDigest" {
+    let t1 = std.tape.fresh(77u64)
+    let rt1 = verify.ReachTracker.new()
+    let a1: Option<bsim.ReplayArtifact> = .None
+    let _ = run_trial("det", 3u64, Mutants.none(), 32u64, 100_000u64, 0u64, true, mut t1, mut rt1, mut a1)
+
+    let t2 = std.tape.fresh(77u64)
+    let rt2 = verify.ReachTracker.new()
+    let a2: Option<bsim.ReplayArtifact> = .None
+    let _ = run_trial("det", 3u64, Mutants.none(), 32u64, 100_000u64, 0u64, true, mut t2, mut rt2, mut a2)
+
+    assert a1 is .Some(r1) && a2 is .Some(r2) && r1.run_digest_blake3 == r2.run_digest_blake3 && r1.run_digest_blake3.len() == 64u64
+}
+
+test "KV linearizability oracle catches stale read and proves valid concurrent history" {
+    let good: Vec<verify.Call<KvOp>> = [
+        verify.Call.completed<KvOp>(0u16, 0u64, 10u64, 0u64, .Put { val: 1u16 }),
+        verify.Call.completed<KvOp>(1u16, 2u64, 8u64, 0u64, .Get { out: .None }),
+        verify.Call.completed<KvOp>(2u16, 5u64, 15u64, 0u64, .Get { out: .Some(1u16) }),
+    ]
+    let p_good = check_kv_linearizable("kv_good", move good, 100_000u64, 64u64)
+    p_good.assert_proved()
+
+    let bad: Vec<verify.Call<KvOp>> = [
+        verify.Call.completed<KvOp>(0u16, 0u64, 10u64, 0u64, .Put { val: 1u16 }),
+        verify.Call.completed<KvOp>(1u16, 12u64, 20u64, 0u64, .Get { out: .None }),
+    ]
+    let p_bad = check_kv_linearizable("kv_bad", move bad, 100_000u64, 64u64)
+    verify.breaks("stale_read", p_bad, kind: .Some(.Linearizability)).assert_caught()
+}
+
+test "M3 (stale_local_read) and M4b (single_node_write) fail linearizability and shrink to replayable HTML" {
+    let p_m3 = run_campaign(
+        "raft_m3",
+        3u64,
+        Mutants { stale_local_read: true },
+        .{ seed: 1u64, trials: 300u64, max_steps: 70u64, shrink_replays: 48u64 },
+    )
+    let p_m4b = run_campaign(
+        "raft_m4b",
+        3u64,
+        Mutants { single_node_write: true },
+        .{ seed: 1u64, trials: 120u64, max_steps: 60u64, shrink_replays: 48u64 },
+    )
+
+    verify.assert_all_break([
+        verify.breaks("M3_stale_local_read", p_m3, kind: .Some(.Linearizability)),
+        verify.breaks("M4b_single_node_write", p_m4b, kind: .Some(.Linearizability)),
+    ])
+
+    // Verify strict bt1_ token replay, conflict witness highlighting, and offline HTML report on shrunk M3.
+    if p_m3 is .Violated { witness: .Tape { witness: tw }, .. } && tw.origin is .Trial { token: .Some(tok), .. } {
+        let captured = capture_trace_from_token(3u64, Mutants { stale_local_read: true }, 70u64, tok)
+        if move captured is .Ok(art) {
+            art.with_witness(tw)
+            let any_conflict = false
+            for c in art.linear.calls {
+                if c.conflict { any_conflict = true }
+            }
+            assert any_conflict
+            assert art.linear.frontier_ns > 0u64
+            assert bsim.render_html_report(art).contains("raft_m3")
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "M1 (skip_vote_fsync), M2 (5-node Fig 8), and M4 (stale_snapshot) mutants break safety invariants" {
+    let p_m1 = run_campaign(
+        "raft_m1",
+        3u64,
+        Mutants { skip_vote_fsync: true },
+        .{ seed: 1u64, trials: 200u64, max_steps: 60u64, shrink_replays: 48u64 },
+    )
+    // M2 (Figure 8 old-term commit bug) structurally requires a 5-node cluster.
+    let p_m2 = run_figure8_campaign(
+        "raft_m2_5n",
+        Mutants { commit_prev_term: true },
+        .{ seed: 1u64, trials: 16u64, max_steps: 40u64, shrink_replays: 32u64 },
+    )
+    let p_m4 = run_campaign(
+        "raft_m4",
+        3u64,
+        Mutants { stale_snapshot_apply: true },
+        .{ seed: 1u64, trials: 200u64, max_steps: 60u64, shrink_replays: 48u64 },
+    )
+
+    verify.assert_all_break([
+        verify.breaks("M1_skip_vote_fsync", p_m1, kind: .Some(.Custom("election_safety"))),
+        verify.breaks("M2_commit_prev_term_5n", p_m2, kind: .Some(.Custom("leader_completeness"))),
+        verify.breaks("M4_stale_snapshot_apply", p_m4, kind: .Some(.Custom("state_machine_safety"))),
+    ])
+
+    // Verify strict bt1_ token replay and offline HTML report generation on the shrunk M2 Figure 8 witness.
+    if p_m2 is .Violated { witness: .Tape { witness: tw }, .. } && tw.origin is .Trial { token: .Some(tok), .. } {
+        let captured = capture_figure8_trace_from_token(Mutants { commit_prev_term: true }, 40u64, tok)
+        assert captured is .Ok(art) && art.scenario == "raft-fig8" && bsim.render_html_report(art).contains("raft_m2_5n")
+    } else {
+        assert false
+    }
+}
+
+test "Raft safety oracle enforces Election Safety, Log Matching, Leader Completeness, and State Machine Safety" {
+    let base_h = 0xcbf2_9ce4_8422_2325u64
+    let cmd1 = Cmd.Put { key: 0u16, val: 1u16 }
+    let cmd2 = Cmd.Put { key: 0u16, val: 2u16 }
+    let h1 = hash_log_step(base_h, 1u64, 1u64, cmd1)
+    let h2 = hash_log_step(h1, 2u64, 1u64, cmd2)
+    let e1 = LogEntry { index: 1u64, term: 1u64, cmd: cmd1, prefix_hash: h1 }
+    let e2 = LogEntry { index: 2u64, term: 1u64, cmd: cmd2, prefix_hash: h2 }
+
+    // 1. Election Safety: two distinct leaders in term 1 fail with `election_safety`.
+    let o1 = Oracle.new(3u64)
+    let a0 = NodeAudit { id: bsim.NodeId { raw: 0u16 }, term: 1u64, is_leader: true, snapshot_index: 0u64, snapshot_term: 0u64, snapshot_hash: base_h, commit_index: 1u64, last_applied: 1u64 }
+    let a1 = NodeAudit { id: bsim.NodeId { raw: 1u16 }, term: 1u64, is_leader: true, snapshot_index: 0u64, snapshot_term: 0u64, snapshot_hash: base_h, commit_index: 1u64, last_applied: 1u64 }
+    let log1: Vec<LogEntry> = [e1]
+    assert o1.check_node(a0, log1.view_of()) is .None
+    assert o1.check_node(a1, log1.view_of()) is .Some(.Fail { kind: .Custom("election_safety"), .. })
+
+    // 2. Log Matching: identical (index=2, term=1) with a valid intra-node prefix_hash chain for
+    //    a different command (`cmd1`) genuinely exercises the cross-node `o.prefix_by_pos` check.
+    let o2 = Oracle.new(3u64)
+    let good_log: Vec<LogEntry> = [e1, e2]
+    let h2_alt = hash_log_step(h1, 2u64, 1u64, cmd1)
+    let bad_e2 = LogEntry { index: 2u64, term: 1u64, cmd: cmd1, prefix_hash: h2_alt }
+    let bad_log: Vec<LogEntry> = [e1, bad_e2]
+    assert o2.check_node(a0, good_log.view_of()) is .None
+    let f1 = NodeAudit { id: bsim.NodeId { raw: 1u16 }, term: 1u64, is_leader: false, snapshot_index: 0u64, snapshot_term: 0u64, snapshot_hash: base_h, commit_index: 1u64, last_applied: 1u64 }
+    assert o2.check_node(f1, bad_log.view_of()) is .Some(.Fail { kind: .Custom("log_matching"), detail, .. }) && detail.contains("log mismatch")
+
+    // 3. Leader Completeness: a new leader in term 2 missing committed index 2 fails `leader_completeness`.
+    let o3 = Oracle.new(3u64)
+    let a0_c2 = NodeAudit { id: bsim.NodeId { raw: 0u16 }, term: 1u64, is_leader: true, snapshot_index: 0u64, snapshot_term: 0u64, snapshot_hash: base_h, commit_index: 2u64, last_applied: 2u64 }
+    assert o3.check_node(a0_c2, good_log.view_of()) is .None
+    let stale_leader = NodeAudit { id: bsim.NodeId { raw: 2u16 }, term: 2u64, is_leader: true, snapshot_index: 0u64, snapshot_term: 0u64, snapshot_hash: base_h, commit_index: 1u64, last_applied: 1u64 }
+    assert o3.check_node(stale_leader, log1.view_of()) is .Some(.Fail { kind: .Custom("leader_completeness"), .. })
+
+    // 4. State Machine Safety: duplicate or regressed `last_applied`, or divergent command at same index fails.
+    let o4 = Oracle.new(3u64)
+    assert o4.observe_applied(bsim.NodeId { raw: 0u16 }, 1u64, cmd1) is .None
+    assert o4.observe_applied(bsim.NodeId { raw: 0u16 }, 1u64, cmd1) is .Some(.Fail { kind: .Custom("state_machine_safety"), .. })
+    assert o4.observe_applied(bsim.NodeId { raw: 1u16 }, 1u64, cmd2) is .Some(.Fail { kind: .Custom("state_machine_safety"), .. })
+    assert o4.observe_applied(bsim.NodeId { raw: 0u16 }, 0u64, cmd1) is .Some(.Fail { kind: .Custom("state_machine_safety"), .. })
+
+    // 5. Log integrity: broken prefix_hash chain, non-monotonic term, non-contiguous index, or uncommitted snapshot.
+    let o5 = Oracle.new(3u64)
+    let broken_h_e2 = LogEntry { index: 2u64, term: 1u64, cmd: cmd2, prefix_hash: h2 ^ 1u64 }
+    let broken_h_log: Vec<LogEntry> = [e1, broken_h_e2]
+    assert o5.check_node(f1, broken_h_log.view_of()) is .Some(.Fail { kind: .Custom("log_matching"), detail, .. }) && detail.contains("broken prefix_hash")
+
+    let gap_e = LogEntry { index: 3u64, term: 1u64, cmd: cmd1, prefix_hash: h1 }
+    let gap_log: Vec<LogEntry> = [gap_e]
+    assert o5.check_node(f1, gap_log.view_of()) is .Some(.Fail { kind: .Custom("log_matching"), .. })
+
+    let snap_audit = NodeAudit { id: bsim.NodeId { raw: 0u16 }, term: 3u64, is_leader: false, snapshot_index: 2u64, snapshot_term: 3u64, snapshot_hash: h2, commit_index: 2u64, last_applied: 2u64 }
+    let nonmono_e = LogEntry { index: 3u64, term: 1u64, cmd: cmd1, prefix_hash: hash_log_step(h2, 3u64, 1u64, cmd1) }
+    let nonmono_log: Vec<LogEntry> = [nonmono_e]
+    assert o5.check_node(snap_audit, nonmono_log.view_of()) is .Some(.Fail { kind: .Custom("log_matching"), .. })
+
+    // Uncommitted snapshot on a follower fails `state_machine_safety`, and on a leader fails `leader_completeness`.
+    let o6 = Oracle.new(3u64)
+    let empty_log: Vec<LogEntry> = []
+    let uncomm_f = NodeAudit { id: bsim.NodeId { raw: 1u16 }, term: 1u64, is_leader: false, snapshot_index: 2u64, snapshot_term: 1u64, snapshot_hash: h2, commit_index: 2u64, last_applied: 2u64 }
+    assert o6.check_node(uncomm_f, empty_log.view_of()) is .Some(.Fail { kind: .Custom("state_machine_safety"), .. })
+    let uncomm_l = NodeAudit { id: bsim.NodeId { raw: 0u16 }, term: 1u64, is_leader: true, snapshot_index: 2u64, snapshot_term: 1u64, snapshot_hash: h2, commit_index: 2u64, last_applied: 2u64 }
+    assert o6.check_node(uncomm_l, empty_log.view_of()) is .Some(.Fail { kind: .Custom("leader_completeness"), .. })
+}
+
+test "InstallSnapshot discards mismatched longer follower log per Raft Figure 13 and 1-node ReadIndex works" {
+    let swarm = verify.SwarmMask.all(bsim.FAULT_AXIS_COUNT)
+    let world = bsim.ClusterWorld.new(2u64, bsim.ClusterFaults {}, swarm, 64u64, false)
+    defer world.close()
+
+    // Node 0 starts with a longer uncommitted term-1 log `[1(t1), 2(t1), 3(t1)]`.
+    let n0_id = bsim.NodeId { raw: 0u16 }
+    let n1_id = bsim.NodeId { raw: 1u16 }
+    world.select_node(n0_id)
+    let .Ok(n0) = boot_node_on(world.disk_mux, world.net_mux, n0_id, 2u64, Mutants.none()) else {
+        assert false
+        return
+    }
+    let h0 = 0xcbf2_9ce4_8422_2325u64
+    let c1 = Cmd.Put { key: 0u16, val: 1u16 }
+    let c2 = Cmd.Put { key: 0u16, val: 2u16 }
+    let c3 = Cmd.Put { key: 0u16, val: 3u16 }
+    let h1 = hash_log_step(h0, 1u64, 1u64, c1)
+    let h2 = hash_log_step(h1, 2u64, 1u64, c2)
+    let h3 = hash_log_step(h2, 3u64, 1u64, c3)
+    n0.current_term = 1u64
+    n0.log.push(LogEntry { index: 1u64, term: 1u64, cmd: c1, prefix_hash: h1 })
+    n0.log.push(LogEntry { index: 2u64, term: 1u64, cmd: c2, prefix_hash: h2 })
+    n0.log.push(LogEntry { index: 3u64, term: 1u64, cmd: c3, prefix_hash: h3 })
+    assert n0.log.len() == 3u64
+
+    // Leader sends InstallSnapshot(term=3, snap_idx=2, snap_term=2) — mismatches n0's log[2].term=1.
+    let snap_hash = hash_log_step(0xcbf2_9ce4_8422_2325u64, 2u64, 2u64, .Put { key: 0u16, val: 9u16 })
+    let msg = std.bytes.Bytes.with_capacity(56u64)
+    msg.push_u64_le(3u64)
+    msg.push_u16_le(n1_id.raw)
+    msg.push_u64_le(2u64)
+    msg.push_u64_le(2u64)
+    msg.push_u64_le(snap_hash)
+    msg.push_u64_le(0u64)
+    put_opt_u16(mut msg, .Some(9u16))
+    put_opt_u16(mut msg, .None)
+    put_opt_u16(mut msg, .None)
+    put_opt_u16(mut msg, .None)
+
+    assert deliver_msg_on(world.disk_mux, world.net_mux, world.probe_mux, mut n0, n1_id, RPC_SNAP, msg.view_of())
+    // Per Raft Fig. 13 Step 7: mismatched suffix entry 3(t1) MUST be discarded completely.
+    assert n0.snapshot_index == 2u64
+    assert n0.snapshot_term == 2u64
+    assert n0.log.is_empty()
+    assert n0.last_log_term() == 2u64
+
+    // Single-node cluster elects itself, commits NoOp immediately, and serves ReadIndex Get immediately.
+    let w1 = bsim.ClusterWorld.new(1u64, bsim.ClusterFaults {}, swarm, 64u64, false)
+    defer w1.close()
+    w1.select_node(n0_id)
+    let .Ok(solo) = boot_node_on(w1.disk_mux, w1.net_mux, n0_id, 1u64, Mutants.none()) else {
+        assert false
+        return
+    }
+    let t = std.tape.zeros()
+    let rt = verify.ReachTracker.new()
+    w1.drain_outbox(mut t, mut rt)
+    let .Some(ev) = w1.queue.pop() else { assert false; return }
+    let .TimerFire { timer_id, kind, .. } = ev.body else { assert false; return }
+    assert fire_timer_on(w1.disk_mux, w1.net_mux, w1.probe_mux, mut solo, timer_id, kind)
+    assert solo.role == .Leader
+    assert solo.commit_index == 1u64
+    assert submit_client_on(w1.disk_mux, w1.net_mux, w1.probe_mux, mut solo, 99u64, 0u16, 0u8, .None, 0u16) is .Ok(true)
+    assert solo.replies.len() == 1u64 && solo.replies[0] is .GetOk { req_id: 99u64, out: .None }
+
+    // Regression: stale-term RPC_AE MUST NOT echo a non-zero read_round alongside newer current_term.
+    let stale_ae = std.bytes.Bytes.with_capacity(44u64)
+    stale_ae.push_u64_le(1u64) // stale term 1 < n0.current_term (3)
+    stale_ae.push_u16_le(n1_id.raw)
+    stale_ae.push_u64_le(0u64)
+    stale_ae.push_u64_le(0u64)
+    stale_ae.push_u64_le(0u64)
+    stale_ae.push_u64_le(77u64) // stale read_round
+    stale_ae.push_u32_le(0u32)
+    world.select_node(n0_id)
+    assert deliver_msg_on(world.disk_mux, world.net_mux, world.probe_mux, mut n0, n1_id, RPC_AE, stale_ae.view_of())
+    let t2 = std.tape.zeros()
+    let rt2 = verify.ReachTracker.new()
+    world.drain_outbox(mut t2, mut rt2)
+    let saw_zero_round = false
+    while world.queue.pop() is .Some(qev) {
+        if qev.body is .DeliverMsg { tag: 4u16, payload, .. } {
+            let at: u64 = 0u64
+            let rep_term = get_u64(payload.view_of(), mut at) ?? 0u64
+            let rep_ok = if at < payload.len() { payload[at] != 0u8 } else { true }
+            at += 1u64
+            let _matched = get_u64(payload.view_of(), mut at) ?? 0u64
+            let rep_round = get_u64(payload.view_of(), mut at) ?? 999u64
+            if rep_term == 3u64 && !rep_ok && rep_round == 0u64 {
+                saw_zero_round = true
+            }
+        }
+    }
+    assert saw_zero_round
+}
+
+test "InstallSnapshot Figure 13 Step 6 retains suffix entries on matching (snap_idx, snap_term) and echoes read_round" {
+    let swarm = verify.SwarmMask.all(bsim.FAULT_AXIS_COUNT)
+    let world = bsim.ClusterWorld.new(2u64, bsim.ClusterFaults {}, swarm, 64u64, false)
+    defer world.close()
+
+    let n0_id = bsim.NodeId { raw: 0u16 }
+    let n1_id = bsim.NodeId { raw: 1u16 }
+    world.select_node(n0_id)
+    let .Ok(n0) = boot_node_on(world.disk_mux, world.net_mux, n0_id, 2u64, Mutants.none()) else {
+        assert false
+        return
+    }
+    let h0 = 0xcbf2_9ce4_8422_2325u64
+    let c1 = Cmd.Put { key: 0u16, val: 1u16 }
+    let c2 = Cmd.Put { key: 0u16, val: 2u16 }
+    let c3 = Cmd.Put { key: 0u16, val: 3u16 }
+    let c4 = Cmd.Put { key: 1u16, val: 4u16 }
+    let h1 = hash_log_step(h0, 1u64, 1u64, c1)
+    let h2 = hash_log_step(h1, 2u64, 1u64, c2)
+    let h3 = hash_log_step(h2, 3u64, 1u64, c3)
+    let h4 = hash_log_step(h3, 4u64, 2u64, c4)
+    n0.current_term = 2u64
+    n0.log.push(LogEntry { index: 1u64, term: 1u64, cmd: c1, prefix_hash: h1 })
+    n0.log.push(LogEntry { index: 2u64, term: 1u64, cmd: c2, prefix_hash: h2 })
+    n0.log.push(LogEntry { index: 3u64, term: 1u64, cmd: c3, prefix_hash: h3 })
+    n0.log.push(LogEntry { index: 4u64, term: 2u64, cmd: c4, prefix_hash: h4 })
+
+    // Leader sends InstallSnapshot(term=2, snap_idx=2, snap_term=1, read_round=7) matching n0's log[2].
+    let msg = std.bytes.Bytes.with_capacity(56u64)
+    msg.push_u64_le(2u64)
+    msg.push_u16_le(n1_id.raw)
+    msg.push_u64_le(2u64)
+    msg.push_u64_le(1u64)
+    msg.push_u64_le(h2)
+    msg.push_u64_le(7u64)
+    put_opt_u16(mut msg, .Some(2u16))
+    put_opt_u16(mut msg, .None)
+    put_opt_u16(mut msg, .None)
+    put_opt_u16(mut msg, .None)
+
+    assert deliver_msg_on(world.disk_mux, world.net_mux, world.probe_mux, mut n0, n1_id, RPC_SNAP, msg.view_of())
+    assert n0.snapshot_index == 2u64
+    assert n0.snapshot_term == 1u64
+    assert n0.snapshot_hash == h2
+    assert n0.commit_index == 2u64
+    assert n0.last_applied == 2u64
+    // Per Raft Fig. 13 Step 6: suffix entries > snap_idx MUST be retained intact.
+    assert n0.log.len() == 2u64
+    assert n0.log[0].index == 3u64 && n0.log[0].term == 1u64 && n0.log[0].prefix_hash == h3
+    assert n0.log[1].index == 4u64 && n0.log[1].term == 2u64 && n0.log[1].prefix_hash == h4
+
+    // Verify RPC_SNAP_REPLY echoes matching term, ack_idx=2, and read_round=7.
+    let t = std.tape.zeros()
+    let rt = verify.ReachTracker.new()
+    world.drain_outbox(mut t, mut rt)
+    let saw_snap_reply = false
+    while world.queue.pop() is .Some(qev) {
+        if qev.body is .DeliverMsg { tag: 6u16, payload, .. } {
+            let at: u64 = 0u64
+            let rep_term = get_u64(payload.view_of(), mut at) ?? 0u64
+            let rep_ack = get_u64(payload.view_of(), mut at) ?? 0u64
+            let rep_round = get_u64(payload.view_of(), mut at) ?? 0u64
+            if rep_term == 2u64 && rep_ack == 2u64 && rep_round == 7u64 {
+                saw_snap_reply = true
+            }
+        }
+    }
+    assert saw_snap_reply
+}
+
+priv fn corrupt_file_on(disk_mux: std.sync.Mutex<bsim.ClusterDiskState>, path: str) -> bool {
+    provide { bsim.ClusterDisk(disk_mux), std.sys.SimFs } {
+        try {
+            let raw = std.sys.Fs.read(path)?
+            raw[raw.len() - 1u64] = raw[raw.len() - 1u64] ^ 0xffu8
+            let f = std.sys.Fs.open(path, .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move f)
+            std.sys.Fs.truncate(f, 0u64)?
+            std.sys.Fs.write_all(f, raw.view_of())?
+            std.sys.Fs.sync(f, .Stable)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+    }
+}
+
+test "Node.boot fails closed on corrupt vote.bin and corrupt state.bin (bad CRC32C)" {
+    let swarm = verify.SwarmMask.all(bsim.FAULT_AXIS_COUNT)
+    let n0_id = bsim.NodeId { raw: 0u16 }
+
+    // 1. Corrupt `/raft-vote/vote.bin` CRC32C -> `Node.boot` must return `.Err`.
+    let w_vote = bsim.ClusterWorld.new(1u64, bsim.ClusterFaults {}, swarm, 64u64, false)
+    defer w_vote.close()
+    w_vote.select_node(n0_id)
+    let .Ok(solo_v) = boot_node_on(w_vote.disk_mux, w_vote.net_mux, n0_id, 1u64, Mutants.none()) else {
+        assert false
+        return
+    }
+    let tv = std.tape.zeros()
+    let rtv = verify.ReachTracker.new()
+    w_vote.drain_outbox(mut tv, mut rtv)
+    let .Some(ev_v) = w_vote.queue.pop() else { assert false; return }
+    let .TimerFire { timer_id: tid_v, kind: kind_v, .. } = ev_v.body else { assert false; return }
+    assert fire_timer_on(w_vote.disk_mux, w_vote.net_mux, w_vote.probe_mux, mut solo_v, tid_v, kind_v)
+    assert corrupt_file_on(w_vote.disk_mux, VOTE_PATH)
+    assert boot_node_on(w_vote.disk_mux, w_vote.net_mux, n0_id, 1u64, Mutants.none()) is .Err(_)
+
+    // 2. Corrupt `/raft/state.bin` CRC32C -> `Node.boot` must return `.Err`.
+    let w_state = bsim.ClusterWorld.new(1u64, bsim.ClusterFaults {}, swarm, 64u64, false)
+    defer w_state.close()
+    w_state.select_node(n0_id)
+    let .Ok(solo_s) = boot_node_on(w_state.disk_mux, w_state.net_mux, n0_id, 1u64, Mutants.none()) else {
+        assert false
+        return
+    }
+    let ts = std.tape.zeros()
+    let rts = verify.ReachTracker.new()
+    w_state.drain_outbox(mut ts, mut rts)
+    let .Some(ev_s) = w_state.queue.pop() else { assert false; return }
+    let .TimerFire { timer_id: tid_s, kind: kind_s, .. } = ev_s.body else { assert false; return }
+    assert fire_timer_on(w_state.disk_mux, w_state.net_mux, w_state.probe_mux, mut solo_s, tid_s, kind_s)
+    assert corrupt_file_on(w_state.disk_mux, STATE_PATH)
+    assert boot_node_on(w_state.disk_mux, w_state.net_mux, n0_id, 1u64, Mutants.none()) is .Err(_)
+}
+
+test "Raft node disk EIO fences node until clean reboot recovery" {
+    let swarm = verify.SwarmMask.all(bsim.FAULT_AXIS_COUNT)
+    let n0_id = bsim.NodeId { raw: 0u16 }
+    let hit_count: u64 = 0u64
+    let saw_unpersisted_rollback = false
+
+    for op_i in 1u64..40u64 {
+        let w = bsim.ClusterWorld.new(1u64, bsim.ClusterFaults {}, swarm, 64u64, false)
+        defer w.close()
+        w.select_node(n0_id)
+
+        let .Ok(solo) = boot_node_on(w.disk_mux, w.net_mux, n0_id, 1u64, Mutants.none()) else {
+            assert false
+            return
+        }
+        let t = std.tape.zeros()
+        let rt = verify.ReachTracker.new()
+        w.drain_outbox(mut t, mut rt)
+        let .Some(ev) = w.queue.pop() else { assert false; return }
+        let .TimerFire { timer_id, kind, .. } = ev.body else { assert false; return }
+        assert fire_timer_on(w.disk_mux, w.net_mux, w.probe_mux, mut solo, timer_id, kind)
+        assert solo.role == .Leader && !solo.fenced && solo.last_log_index() == 1u64
+
+        // Inject disk EIO at mutating op `op_i` so `persist_log()` fails and fences the node.
+        w.disk_mux.with(|mut st: bsim.ClusterDiskState| {
+            st.set_faults(0u64, std.sim.SimFsFaults { eio_at: op_i, space: 0u64, subsector_tear: false })
+        })
+        let res = submit_client_on(w.disk_mux, w.net_mux, w.probe_mux, mut solo, 10u64, 0u16, 1u8, .None, 42u16)
+        if res is .Err(_) {
+            hit_count += 1u64
+            assert solo.fenced
+
+            // Clear disk EIO faults: fenced node MUST still reject every subsequent op, timer, and message.
+            w.disk_mux.with(|mut st: bsim.ClusterDiskState| {
+                st.set_faults(0u64, std.sim.SimFsFaults { eio_at: 0u64, space: 0u64, subsector_tear: false })
+            })
+            assert submit_client_on(w.disk_mux, w.net_mux, w.probe_mux, mut solo, 11u64, 0u16, 0u8, .None, 0u16) is .Err(_)
+            assert submit_client_on(w.disk_mux, w.net_mux, w.probe_mux, mut solo, 12u64, 0u16, 1u8, .None, 43u16) is .Err(_)
+            assert !fire_timer_on(w.disk_mux, w.net_mux, w.probe_mux, mut solo, timer_id, kind)
+            let empty_payload: Vec<u8> = []
+            assert !deliver_msg_on(w.disk_mux, w.net_mux, w.probe_mux, mut solo, n0_id, RPC_AE, empty_payload.view_of())
+
+            // Reboot recovers cleanly from durable on-disk state.
+            let .Ok(rebooted) = boot_node_on(w.disk_mux, w.net_mux, n0_id, 1u64, Mutants.none()) else {
+                assert false
+                return
+            }
+            assert !rebooted.fenced
+            assert rebooted.current_term == 1u64
+            assert rebooted.last_log_index() >= 1u64 && rebooted.last_log_index() <= 2u64
+            if rebooted.last_log_index() == 1u64 {
+                saw_unpersisted_rollback = true
+            }
+        }
+    }
+    assert hit_count >= 4u64 && saw_unpersisted_rollback
+}
+
+test "healthy 1-node Raft campaign passes reachability and linearizability cleanly" {
+    let proof_1n = run_campaign(
+        "raft_healthy_1n",
+        1u64,
+        Mutants.none(),
+        .{ seed: 1u64, trials: 20u64, max_steps: 60u64, shrink_replays: 32u64 },
+    )
+    proof_1n.assert_ok()
+}

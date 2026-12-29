@@ -1,0 +1,13 @@
+Package {
+    name: "bsim-cli"
+    version: "0.1.0"
+    entry: "bsim_cli.main"
+    caps: [.Env, .Fs, .Stdio]
+    test_caps: []
+    deps: [
+        Dep { name: "bsim", source: .Path { path: "../bsim-core" }, caps: [] }
+        Dep { name: "bsim.wal", source: .Path { path: "../bsim-wal" }, caps: [] }
+        Dep { name: "bsim.raft", source: .Path { path: "../bsim-raft" }, caps: [] }
+        Dep { name: "verify", source: .Blood, caps: [] }
+    ]
+}

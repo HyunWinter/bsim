@@ -1,0 +1,69 @@
+/// Streaming BLAKE3 canonical event digest for cross-platform bit-for-bit determinism proofs.
+namespace bsim
+
+/// Canonical event kind tags hashed into `RunDigest`.
+pub const DIGEST_MSG_SEND: u8 = 1u8
+pub const DIGEST_MSG_DROP: u8 = 2u8
+pub const DIGEST_MSG_DELIVER: u8 = 3u8
+pub const DIGEST_TIMER_FIRE: u8 = 4u8
+pub const DIGEST_PARTITION: u8 = 5u8
+pub const DIGEST_NODE_CRASH: u8 = 6u8
+pub const DIGEST_NODE_REBOOT: u8 = 7u8
+pub const DIGEST_CLIENT_OP: u8 = 8u8
+pub const DIGEST_CLOCK_DRIFT: u8 = 10u8
+pub const DIGEST_TIMER_DROP: u8 = 11u8
+
+/// Streaming BLAKE3 hasher over canonical little-endian simulation event records.
+/// Reuses one pre-allocated staging buffer so warm steps perform zero heap allocations.
+pub struct RunDigest {
+    priv hasher: std.hash.Blake3,
+    priv scratch: std.bytes.Bytes,
+    pub event_count: u64,
+}
+
+/// Creates a fresh streaming digest with a 64-byte pre-allocated staging buffer.
+pub fn RunDigest.new() -> RunDigest {
+    RunDigest {
+        hasher: std.hash.Blake3.new(),
+        scratch: std.bytes.Bytes.with_capacity(64u64),
+        event_count: 0u64,
+    }
+}
+
+/// Absorbs one canonical event header plus optional payload bytes.
+pub fn RunDigest.record(
+    mut d: RunDigest,
+    step: u64,
+    true_ns: u64,
+    kind: u8,
+    node_a: u16,
+    node_b: u16,
+    tag: u16,
+    aux: u64,
+    payload: [u8],
+) {
+    d.scratch.clear()
+    d.scratch.push_u64_le(step)
+    d.scratch.push_u64_le(true_ns)
+    d.scratch.push_byte(kind)
+    d.scratch.push_u16_le(node_a)
+    d.scratch.push_u16_le(node_b)
+    d.scratch.push_u16_le(tag)
+    d.scratch.push_u64_le(aux)
+    d.scratch.push_u64_le(payload.len())
+    d.hasher.update(d.scratch.view_of())
+    if payload.len() > 0u64 {
+        d.hasher.update(payload)
+    }
+    d.event_count += 1u64
+}
+
+/// Formats the 32-byte BLAKE3 digest as a 64-character lowercase hexadecimal string.
+pub fn RunDigest.finish_hex(d: RunDigest) -> str {
+    let raw = d.hasher.finish()
+    let out = ""
+    for i in 0..32u64 {
+        std.text.push_hex_u64(mut out, raw[i].to_u64(), 2u64)
+    }
+    out
+}

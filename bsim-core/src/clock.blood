@@ -1,0 +1,72 @@
+/// Per-node integer fixed-point monotonic clock with drift (ppm).
+/// Uses pure integer arithmetic so readings are bit-identical across x86-64, ARM64, Wasm32, and VM.
+namespace bsim
+
+priv const PPM_SCALE: i64 = 1_000_000i64
+
+/// Independent clock parameters for one simulated node.
+/// Monotonic time is piecewise linear over `true_ns`: whenever `drift_ppm` changes, `(base_true_ns,
+/// base_mono_ns)` snapshots the current reading so monotonic time never steps backward.
+@derive(Copy, Eq, Show)
+pub struct NodeClockState {
+    pub base_true_ns: u64 = 0u64,
+    pub base_mono_ns: u64 = 0u64,
+    pub drift_ppm: i32 = 0i32,
+}
+
+/// Computes the node's monotonic reading at global `true_ns` using pure integer math.
+pub fn NodeClockState.mono_at(c: NodeClockState, true_ns: u64) -> u64 {
+    if true_ns <= c.base_true_ns {
+        return c.base_mono_ns
+    }
+    let dt = true_ns - c.base_true_ns
+    let ppm = c.drift_ppm.to_i64()
+    // Split quotient and remainder so `dt * rate` cannot overflow even for multi-year virtual runs.
+    let rate = PPM_SCALE + ppm
+    if rate <= 0i64 {
+        return c.base_mono_ns
+    }
+    let rate_u = rate.to_u64()
+    let scale_u = PPM_SCALE.to_u64()
+    let q = dt / scale_u
+    let r = dt % scale_u
+    let scaled = q.saturating_mul(rate_u).saturating_add((r.saturating_mul(rate_u)) / scale_u)
+    c.base_mono_ns.saturating_add(scaled)
+}
+
+/// Updates `drift_ppm` at `true_ns` while preserving strict monotonicity of `mono_at`.
+/// Ignores regressive `true_ns < c.base_true_ns` calls so the anchor never moves backward.
+pub fn NodeClockState.set_drift(mut c: NodeClockState, true_ns: u64, drift_ppm: i32) {
+    if true_ns < c.base_true_ns { return }
+    let cur_mono = c.mono_at(true_ns)
+    c.base_true_ns = true_ns
+    c.base_mono_ns = cur_mono
+    c.drift_ppm = drift_ppm
+}
+
+/// Computes the earliest global `true_ns >= now_true_ns` at which this node's drifted monotonic
+/// clock has advanced by at least `local_delay_ns` (pure overflow-safe integer arithmetic).
+pub fn NodeClockState.true_ns_for_local_delay(c: NodeClockState, now_true_ns: u64, local_delay_ns: u64) -> u64 {
+    if local_delay_ns == 0u64 { return now_true_ns }
+    let rate = PPM_SCALE + c.drift_ppm.to_i64()
+    if rate <= 0i64 { return std.u64.MAX }
+    let start_mono = c.mono_at(now_true_ns)
+    let target_delta = (start_mono - c.base_mono_ns).saturating_add(local_delay_ns)
+    let rate_u = rate.to_u64()
+    let scale_u = PPM_SCALE.to_u64()
+    let q = target_delta / rate_u
+    let r = target_delta % rate_u
+    let rem_num = r.saturating_mul(scale_u)
+    let rem_dt = if rem_num == 0u64 { 0u64 } else { rem_num.saturating_add(rate_u - 1u64) / rate_u }
+    let total_dt = q.saturating_mul(scale_u).saturating_add(rem_dt)
+    let due = c.base_true_ns.saturating_add(total_dt)
+    std.num.max<u64>(now_true_ns, due)
+}
+
+/// Computes the earliest global `true_ns >= now_true_ns` at which this node's monotonic clock
+/// reaches at least `target_mono_ns` (returns `std.u64.MAX` if the clock is stopped while target > now).
+pub fn NodeClockState.true_ns_for_mono_target(c: NodeClockState, now_true_ns: u64, target_mono_ns: u64) -> u64 {
+    let cur_mono = c.mono_at(now_true_ns)
+    if target_mono_ns <= cur_mono { return now_true_ns }
+    c.true_ns_for_local_delay(now_true_ns, target_mono_ns - cur_mono)
+}

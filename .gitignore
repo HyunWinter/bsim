@@ -1,0 +1,26 @@
+# Blood toolchain caches and build outputs
+.blood/
+target/
+dist/
+ci-out/
+*.exe
+*.out
+*.pdb
+*.obj
+*.o
+*.lib
+*.a
+*.ilk
+*.dSYM/
+bsim-cli/bsim
+bsim-cli/bsim_cli
+
+# Generated replay artifacts and HTML reports
+*.bsim.json
+*.html
+
+# OS / editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

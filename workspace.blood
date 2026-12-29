@@ -1,0 +1,4 @@
+Workspace {
+    members: ["bsim-core", "bsim-wal", "bsim-raft", "bsim-cli"]
+    toolchain: "0.0.25"
+}

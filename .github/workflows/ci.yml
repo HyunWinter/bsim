@@ -1,0 +1,193 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  BLOOD_VERSION: "0.0.25"
+
+jobs:
+  verify:
+    name: Verify (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install native linker prerequisites (Linux)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang lld
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            ASSET="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            EXPECTED="0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84"
+          else
+            ARCH="$(uname -m)"
+            if [ "${ARCH}" != "arm64" ]; then
+              echo "Unsupported macOS architecture: expected arm64, got ${ARCH}"
+              exit 1
+            fi
+            ASSET="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+            EXPECTED="d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566"
+          fi
+          BASE_URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          mkdir -p "$HOME/.blood-bin"
+          curl -fsSL "${BASE_URL}/${ASSET}" -o "/tmp/${ASSET}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            ACTUAL="$(sha256sum "/tmp/${ASSET}" | awk '{ print $1 }')"
+          else
+            ACTUAL="$(shasum -a 256 "/tmp/${ASSET}" | awk '{ print $1 }')"
+          fi
+          if [ "${ACTUAL}" != "${EXPECTED}" ]; then
+            echo "SHA256 mismatch for ${ASSET}: expected ${EXPECTED}, got ${ACTUAL}"
+            exit 1
+          fi
+          tar -xzf "/tmp/${ASSET}" -C "$HOME/.blood-bin"
+          BLOOD_BIN="$(find "$HOME/.blood-bin" -name blood -type f -perm -u+x -print -quit)"
+          if [ -z "${BLOOD_BIN}" ]; then
+            echo "blood binary not found after extracting ${ASSET}"
+            exit 1
+          fi
+          echo "$(dirname "${BLOOD_BIN}")" >> "$GITHUB_PATH"
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} and verify LLVM (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $asset = "blood-$env:BLOOD_VERSION-windows-x86_64.zip"
+          $expected = "5a1b0c39c73243f5371d05e60f9f9880255f1d8e3b5069a86c4c77f4bf81b914"
+          $baseUrl = "https://github.com/anomalyco/blood/releases/download/v$env:BLOOD_VERSION"
+          $dest = "$env:USERPROFILE\.blood-bin"
+          New-Item -ItemType Directory -Force -Path $dest | Out-Null
+          Invoke-WebRequest -Uri "$baseUrl/$asset" -OutFile "$env:TEMP\$asset"
+          $actual = (Get-FileHash -Algorithm SHA256 "$env:TEMP\$asset").Hash.ToLowerInvariant()
+          if ($actual -ne $expected) { throw "SHA256 mismatch for ${asset}: expected $expected, got $actual" }
+          Expand-Archive -Path "$env:TEMP\$asset" -DestinationPath $dest -Force
+          $binDir = (Get-ChildItem -Path $dest -Recurse -Filter 'blood.exe' | Select-Object -First 1).DirectoryName
+          if (-not $binDir) { throw "blood.exe not found after extracting $asset" }
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+          if (Test-Path 'C:\Program Files\LLVM\bin') {
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+            $env:PATH = "C:\Program Files\LLVM\bin;$env:PATH"
+          }
+          if (-not (Get-Command clang.exe -ErrorAction SilentlyContinue) -or -not (Get-Command lld-link.exe -ErrorAction SilentlyContinue)) {
+            choco install llvm --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install llvm failed with exit code $LASTEXITCODE" }
+            Add-Content -Path $env:GITHUB_PATH -Value 'C:\Program Files\LLVM\bin'
+          }
+
+      - name: Static check, lint, dead-code, and test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood pkg fetch
+          blood check
+          blood lint
+          blood lint --dead
+          BLOOD_NO_VERDICT_CACHE=1 blood test
+
+      - name: Build CLI and run E2E + 100x determinism replay
+        shell: bash
+        run: |
+          set -euo pipefail
+          (cd bsim-cli && blood build -o bsim)
+          CLI="./bsim-cli/bsim"
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            CLI="./bsim-cli/bsim.exe"
+          fi
+          mkdir -p ci-out
+          "${CLI}" --version > ci-out/ver.out 2> ci-out/ver.err
+          test ! -s ci-out/ver.err
+          grep -q '^0\.1\.0' ci-out/ver.out
+
+          set +e
+          "${CLI}" run raft --mutant bogus --trials 4 >/dev/null 2>&1
+          rc=$?
+          set -e
+          test "${rc}" -eq 2
+
+          printf '{}' > ci-out/empty.json
+          set +e
+          "${CLI}" report ci-out/empty.json --out ci-out/empty.html >/dev/null 2>&1
+          rc=$?
+          set -e
+          test "${rc}" -eq 3
+
+          "${CLI}" mutants --seed 1 --trials 300
+
+          run_expect_violation() {
+            set +e
+            "${CLI}" run "$@"
+            local rc=$?
+            set -e
+            if [ "${rc}" -ne 1 ]; then
+              echo "Expected violation exit code 1, got ${rc} for: $*"
+              exit 1
+            fi
+          }
+
+          run_expect_violation raft --mutant m3 --seed 1 --trials 300 --max-steps 70 --shrink-replays 48 --out ci-out/m3.bsim.json
+          run_expect_violation raft-fig8 --mutant m2 --seed 1 --trials 16 --max-steps 40 --shrink-replays 32 --out ci-out/m2.bsim.json
+          run_expect_violation wal --mutant m5 --seed 1 --trials 60 --max-steps 20 --shrink-replays 48 --out ci-out/m5.bsim.json
+
+          "${CLI}" replay ci-out/m3.bsim.json --repeat 100 | tr -d '\r' | tee ci-out/digest-m3.txt
+          "${CLI}" replay ci-out/m2.bsim.json --repeat 100 | tr -d '\r' | tee ci-out/digest-m2.txt
+          "${CLI}" replay ci-out/m5.bsim.json --repeat 100 | tr -d '\r' | tee ci-out/digest-m5.txt
+          "${CLI}" report ci-out/m3.bsim.json --out ci-out/m3.html
+          "${CLI}" report ci-out/m2.bsim.json --out ci-out/m2.html
+          "${CLI}" report ci-out/m5.bsim.json --out ci-out/m5.html
+          for html in ci-out/m3.html ci-out/m2.html ci-out/m5.html; do
+            test -s "${html}"
+            grep -q '<svg' "${html}"
+            if grep -qE 'https?://' "${html}"; then
+              echo "Unexpected external URL in offline HTML report: ${html}"
+              exit 1
+            fi
+          done
+
+      - name: Upload OS digest proof
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.os }}
+          path: ci-out/digest-*.txt
+          if-no-files-found: error
+
+  cross-os-determinism:
+    name: Cross-OS Bit-Identical BLAKE3 Proof
+    needs: verify
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: digests
+      - name: Assert identical BLAKE3 RunDigest across Linux, macOS, and Windows
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in digest-m3.txt digest-m2.txt digest-m5.txt; do
+            grep -qE '^REPLAY OK \(100/100 bit-identical BLAKE3 [0-9a-f]{64}\)$' "digests/digests-ubuntu-latest/${f}"
+            diff -u --strip-trailing-cr "digests/digests-ubuntu-latest/${f}" "digests/digests-macos-latest/${f}"
+            diff -u --strip-trailing-cr "digests/digests-ubuntu-latest/${f}" "digests/digests-windows-latest/${f}"
+          done
+          echo "Cross-OS BLAKE3 RunDigest matched 100% across Linux, macOS, and Windows."

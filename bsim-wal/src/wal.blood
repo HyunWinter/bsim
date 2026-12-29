@@ -1,0 +1,631 @@
+/// Scenario S3: Crash-consistent durable WAL + atomic checkpoint KV transaction engine.
+/// Uses standard `std.sys.Fs` so the exact same code runs against live disks and `bsim.ClusterDisk`.
+namespace bsim.wal
+
+pub const DATA_DIR: str = "/data"
+pub const WAL_PATH: str = "/data/wal.log"
+pub const CKPT_PATH: str = "/data/ckpt.dat"
+pub const CKPT_TMP_PATH: str = "/data/ckpt.tmp"
+
+priv const WAL_MAGIC: u32 = 0x5741_4C31u32
+priv const CKPT_MAGIC: u32 = 0x434B_5054u32
+/// 560-byte WAL frame deliberately spans a 512-byte sector boundary so `subsector_tear`
+/// separates `key_a`/`val_a` (sector 0) from `key_b`/`val_b` (sector 1).
+pub const WAL_FRAME_LEN: u64 = 560u64
+priv const CKPT_LEN: u64 = 24u64
+pub const KV_SLOTS: u64 = 4u64
+
+/// Controlled single-line bug toggles for fail-first mutation gates (`verify.breaks`).
+@derive(Copy, Eq, Show)
+pub struct Mutants {
+    /// M5: omit `Fs.sync_dir_os` after renaming `/data/ckpt.tmp -> /data/ckpt.dat`.
+    pub skip_dir_sync: bool = false,
+    /// M6: skip `std.hash.crc32c` validation when replaying WAL tail records.
+    pub skip_crc_check: bool = false,
+    /// M7: retry `Fs.sync` after `EIO` without rewriting dirty data (Linux fsyncgate bug).
+    pub retry_sync_after_eio: bool = false,
+}
+
+/// Clean (bug-free) WAL configuration.
+pub fn Mutants.none() -> Mutants {
+    Mutants {}
+}
+
+/// Atomic two-key batch update (`key_a` and `key_b` must commit together or not at all).
+@derive(Copy, Eq, Show)
+pub struct TxBatch {
+    pub key_a: u16,
+    pub val_a: u16,
+    pub key_b: u16,
+    pub val_b: u16,
+}
+
+/// Durable KV engine backed by append-only CRC32C WAL and atomic checkpoint replacement.
+pub struct Engine {
+    pub kv: [u16; 4],
+    pub lsn: u64,
+    pub base_lsn: u64,
+    pub wal_end: u64,
+    pub fenced: bool,
+    pub mutants: Mutants,
+    priv wal_fd: std.os.Fd,
+}
+
+priv fn load_u16_le(bytes: [u8], at: u64) -> u16 {
+    bytes[at].to_u16() | (bytes[at + 1u64].to_u16() << 8u16)
+}
+
+priv fn load_u32_le(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32()
+        | (bytes[at + 1u64].to_u32() << 8u32)
+        | (bytes[at + 2u64].to_u32() << 16u32)
+        | (bytes[at + 3u64].to_u32() << 24u32)
+}
+
+priv fn load_u64_le(bytes: [u8], at: u64) -> u64 {
+    load_u32_le(bytes, at).to_u64() | (load_u32_le(bytes, at + 4u64).to_u64() << 32u64)
+}
+
+/// Encodes one 560-byte WAL frame with CRC32C over bytes `8..560`.
+priv fn encode_wal_frame(lsn: u64, batch: TxBatch) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(WAL_FRAME_LEN - 8u64)
+    body.push_u64_le(lsn)
+    body.push_u16_le(batch.key_a)
+    body.push_u16_le(batch.val_a)
+    let fill = (lsn & 0xFFu64).to_u8()
+    for _ in 0..500u64 {
+        body.push_byte(fill)
+    }
+    body.push_u16_le(batch.key_b)
+    body.push_u16_le(batch.val_b)
+    for _ in 0..36u64 {
+        body.push_byte(0xA5u8)
+    }
+    let crc = std.hash.crc32c(body.view_of())
+
+    let frame = std.bytes.Bytes.with_capacity(WAL_FRAME_LEN)
+    frame.push_u32_le(WAL_MAGIC)
+    frame.push_u32_le(crc)
+    frame.push_bytes(body.view_of())
+    std.slice.to_vec<u8>(frame.view_of())
+}
+
+/// Encodes a 24-byte checkpoint snapshot with CRC32C over bytes `8..24`.
+priv fn encode_checkpoint(base_lsn: u64, kv: [u16; 4]) -> Vec<u8> {
+    let body = std.bytes.Bytes.with_capacity(16u64)
+    body.push_u64_le(base_lsn)
+    for i in 0..KV_SLOTS {
+        body.push_u16_le(kv[i])
+    }
+    let crc = std.hash.crc32c(body.view_of())
+
+    let out = std.bytes.Bytes.with_capacity(CKPT_LEN)
+    out.push_u32_le(CKPT_MAGIC)
+    out.push_u32_le(crc)
+    out.push_bytes(body.view_of())
+    std.slice.to_vec<u8>(out.view_of())
+}
+
+/// Opens `/data`, loads a valid checkpoint if present, replays all intact WAL frames,
+/// truncates any torn tail, and returns a ready `Engine`.
+pub fn Engine.open(mutants: Mutants) -> Engine needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(DATA_DIR)?
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str("/"))?
+    if std.sys.Fs.exists(CKPT_TMP_PATH)? {
+        std.sys.Fs.remove(CKPT_TMP_PATH)?
+    }
+
+    let kv: [u16; 4] = [0u16, 0u16, 0u16, 0u16]
+    let base_lsn: u64 = 0u64
+
+    if std.sys.Fs.exists(CKPT_PATH)? {
+        let raw = std.sys.Fs.read(CKPT_PATH)?
+        if raw.len() != CKPT_LEN {
+            fail std.sys.io(.Invalid, "corrupt checkpoint length")
+        }
+        let slice = raw.view_of()
+        let magic = load_u32_le(slice, 0u64)
+        let stored_crc = load_u32_le(slice, 4u64)
+        let calc_crc = std.hash.crc32c(slice[8u64..CKPT_LEN])
+        if magic != CKPT_MAGIC || (!mutants.skip_crc_check && stored_crc != calc_crc) {
+            fail std.sys.io(.Invalid, "corrupt checkpoint header or crc32c")
+        }
+        base_lsn = load_u64_le(slice, 8u64)
+        kv[0] = load_u16_le(slice, 16u64)
+        kv[1] = load_u16_le(slice, 18u64)
+        kv[2] = load_u16_le(slice, 20u64)
+        kv[3] = load_u16_le(slice, 22u64)
+    }
+
+    let wal_fd = std.sys.Fs.open(WAL_PATH, .ReadWriteCreate)?
+    errdefer std.sys.Fs.close_quiet(move wal_fd)
+    std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(DATA_DIR))?
+    let file_len = std.sys.Fs.size(wal_fd)?
+    let buf = std.bytes.Bytes.with_capacity(file_len)
+    let read_total: u64 = 0u64
+    while read_total < file_len {
+        let got = std.sys.Fs.read_at(wal_fd, read_total, file_len - read_total, mut buf)?
+        if got == 0u64 {
+            fail std.sys.io(.UnexpectedEof, "short wal read during recovery")
+        }
+        read_total += got
+    }
+    let bytes = buf.view_of()
+
+    let cur_lsn = base_lsn
+    let valid_end: u64 = 0u64
+    let off: u64 = 0u64
+    while off + WAL_FRAME_LEN <= bytes.len() {
+        let frame = bytes[off..off + WAL_FRAME_LEN]
+        let magic = load_u32_le(frame, 0u64)
+        if magic != WAL_MAGIC { break }
+        let stored_crc = load_u32_le(frame, 4u64)
+        let calc_crc = std.hash.crc32c(frame[8u64..WAL_FRAME_LEN])
+        if !mutants.skip_crc_check && stored_crc != calc_crc { break }
+
+        let rec_lsn = load_u64_le(frame, 8u64)
+        if cur_lsn == base_lsn && rec_lsn <= base_lsn {
+            off += WAL_FRAME_LEN
+            valid_end = off
+            continue
+        }
+        if rec_lsn != cur_lsn + 1u64 { break }
+
+        let ka = load_u16_le(frame, 16u64).to_u64()
+        let va = load_u16_le(frame, 18u64)
+        let kb = load_u16_le(frame, 520u64).to_u64()
+        let vb = load_u16_le(frame, 522u64)
+        if ka < KV_SLOTS { kv[ka] = va }
+        if kb < KV_SLOTS { kv[kb] = vb }
+        cur_lsn = rec_lsn
+        off += WAL_FRAME_LEN
+        valid_end = off
+    }
+
+    if valid_end < file_len {
+        std.sys.Fs.truncate(wal_fd, valid_end)?
+        std.sys.Fs.sync(wal_fd, .Stable)?
+    }
+
+    Engine {
+        kv,
+        lsn: cur_lsn,
+        base_lsn,
+        wal_end: valid_end,
+        fenced: false,
+        mutants,
+        wal_fd: move wal_fd,
+    }
+}
+
+/// Closes the underlying WAL descriptor cleanly.
+pub fn Engine.close(move e: Engine) needs { std.sys.Fs } {
+    let Engine { wal_fd, .. } = move e
+    std.sys.Fs.close_quiet(move wal_fd)
+}
+
+/// Reads key `key` (`0..4`) from the in-memory state.
+pub fn Engine.get(e: Engine, key: u16) -> u16 {
+    let idx = key.to_u64()
+    if idx < KV_SLOTS { e.kv[idx] } else { 0u16 }
+}
+
+/// Appends and fsyncs one atomic two-key transaction batch.
+/// On write or sync error, fences the engine instead of retrying `sync` alone (unless M7 is enabled).
+pub fn Engine.commit(mut e: Engine, batch: TxBatch) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if e.fenced {
+        fail std.sys.io(.Invalid, "wal engine fenced after io error")
+    }
+    let next_lsn = e.lsn + 1u64
+    let frame = encode_wal_frame(next_lsn, batch)
+    let write_res: Result<(), std.sys.IoError> = try {
+        let n = std.sys.Fs.write_at(e.wal_fd, e.wal_end, frame.view_of())?
+        if n != frame.len() {
+            fail std.sys.io(.Invalid, "short wal frame write")
+        }
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if write_res is .Err(err) {
+        e.fenced = true
+        fail err
+    }
+
+    try {
+        std.sys.Fs.sync(e.wal_fd, .Stable)?
+    } catch {
+        err => {
+            if e.mutants.retry_sync_after_eio {
+                std.sys.Fs.sync(e.wal_fd, .Stable)?
+            } else {
+                e.fenced = true
+                fail err
+            }
+        },
+    }
+
+    let ka = batch.key_a.to_u64()
+    let kb = batch.key_b.to_u64()
+    if ka < KV_SLOTS { e.kv[ka] = batch.val_a }
+    if kb < KV_SLOTS { e.kv[kb] = batch.val_b }
+    e.lsn = next_lsn
+    e.wal_end += WAL_FRAME_LEN
+    e.lsn
+}
+
+/// Atomically writes `/data/ckpt.dat` and compacts `/data/wal.log` after directory fsync.
+/// Fences the engine on any I/O error (including EIO after `truncate(0)`) to prevent 0-hole corruption.
+pub fn Engine.checkpoint(mut e: Engine) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if e.fenced {
+        fail std.sys.io(.Invalid, "wal engine fenced after io error")
+    }
+    let bytes = encode_checkpoint(e.lsn, e.kv)
+    let res: Result<(), std.sys.IoError> = try {
+        {
+            let tmp = std.sys.Fs.open(CKPT_TMP_PATH, .ReadWriteCreate)?
+            defer std.sys.Fs.close_quiet(move tmp)
+            std.sys.Fs.truncate(tmp, 0u64)?
+            std.sys.Fs.write_all(tmp, bytes.view_of())?
+            std.sys.Fs.sync(tmp, .Stable)?
+        }
+        std.sys.Fs.rename(CKPT_TMP_PATH, CKPT_PATH)?
+        if !e.mutants.skip_dir_sync {
+            std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(DATA_DIR))?
+        }
+        std.sys.Fs.truncate(e.wal_fd, 0u64)?
+        e.base_lsn = e.lsn
+        e.wal_end = 0u64
+        std.sys.Fs.sync(e.wal_fd, .Stable)?
+        .Ok(())
+    } catch {
+        err => .Err(err),
+    }
+    if res is .Err(err) {
+        e.fenced = true
+        fail err
+    }
+}
+
+priv fn wal_mutant_label(m: Mutants) -> str {
+    if m.skip_dir_sync { "m5" }
+    else if m.skip_crc_check { "m6" }
+    else if m.retry_sync_after_eio { "m7" }
+    else { "none" }
+}
+
+priv const PAIR_VAL_OFFSET: u16 = 1000u16
+
+priv fn pair_atomic(va: u16, vb: u16) -> bool {
+    (va == 0u16 && vb == 0u16) || (va > 0u16 && vb >= PAIR_VAL_OFFSET && vb - PAIR_VAL_OFFSET == va)
+}
+
+/// Executes one WAL trial over an already-borrowed `disk_mux` parameter, optionally recording a `.bsim.json` trace.
+priv fn close_opt_engine(move slot: Option<Engine>) needs { std.sys.Fs } {
+    if move slot is .Some(e) { e.close() }
+}
+
+priv fn put_opt_engine(mut slot: Option<Engine>, move next: Engine) needs { std.sys.Fs } {
+    close_opt_engine(std.mem.replace<Option<Engine>>(mut slot, .Some(move next)))
+}
+
+priv fn run_wal_trial_on(
+    suite: str,
+    disk_mux: std.sync.Mutex<bsim.ClusterDiskState>,
+    mutants: Mutants,
+    max_steps: u64,
+    planned: u64,
+    eio_at: u64,
+    trace_enabled: bool,
+    mut t: std.Tape,
+    mut rt: verify.ReachTracker,
+    mut artifact_out: Option<bsim.ReplayArtifact>,
+) -> verify.Check {
+    // Track committed values across both disjoint key pairs: pair 0 = (k1, k2), pair 1 = (k3, k0).
+    // Using `val_b = val_a + 1000` ensures sector-1 zero-fill tears (`kb=0, vb=0`) always break atomicity.
+    let last_committed: [u16; 2] = [0u16, 0u16]
+    let next_v: u16 = 1u16
+    let recovered_once = false
+    let digest = bsim.RunDigest.new()
+    let events: Vec<bsim.TraceEvent> = []
+    let seq: u64 = 0u64
+    let last_step: u64 = 0u64
+
+    provide { bsim.ClusterDisk(disk_mux), std.sys.SimFs } {
+        let opened: Result<Engine, std.sys.IoError> = try { .Ok(Engine.open(mutants)?) } catch { e => .Err(e) }
+        let .Ok(first_eng) = move opened else {
+            return verify.Check.fail("open", .Custom("wal_open_failed"), "initial wal open failed")
+        }
+        let eng_slot: Option<Engine> = .Some(move first_eng)
+        defer close_opt_engine(move eng_slot)
+
+        let active_faults = std.sim.SimFsFaults {
+            eio_at,
+            space: 0u64,
+            drop_dirty_on_sync_eio: true,
+            subsector_tear: true,
+        }
+        let recovery_faults = std.sim.SimFsFaults {
+            eio_at: 0u64,
+            space: 0u64,
+            drop_dirty_on_sync_eio: true,
+            subsector_tear: true,
+        }
+        disk_mux.with(|mut st: bsim.ClusterDiskState| {
+            st.set_faults(0u64, active_faults)
+        })
+
+        let failed: Option<verify.Check> = .None
+        for step_i in 0..planned {
+            if t.draw_limit_hit() { break }
+            if next_v >= std.u16.MAX - PAIR_VAL_OFFSET { break }
+            let s0 = t.at
+            let step_no = step_i + 1u64
+            last_step = step_no
+            let t_ns = step_no * 1_000_000u64
+            // Fixed 2-slot step frame: op (0=commit, 1=checkpoint, 2=crash+recover, 3=dirty-write+crash), pair (0 or 1)
+            let op = t.pick(4u64)
+            let pair_idx = t.pick(2u64)
+            let (ka, kb): (u16, u16) = if pair_idx == 0u64 { (1u16, 2u16) } else { (3u16, 0u16) }
+
+            let cur = std.mem.replace<Option<Engine>>(mut eng_slot, .None)
+            let .Some(eng) = move cur else { break }
+
+            if op == 0u64 {
+                let v = next_v
+                next_v += 1u16
+                let committed = try {
+                    let _ = eng.commit(TxBatch { key_a: ka, val_a: v, key_b: kb, val_b: v + PAIR_VAL_OFFSET })?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if committed {
+                    last_committed[pair_idx] = v
+                    let _ = rt.sometimes("committed", true)
+                    if recovered_once {
+                        let _ = rt.sometimes("committed_after_recovery", true)
+                    }
+                }
+                let ok_u64 = if committed { 1u64 } else { 0u64 }
+                digest.record(step_no, t_ns, bsim.DIGEST_CLIENT_OP, 0u16, 0u16, pair_idx.to_u16(), (v.to_u64() << 1u64) | ok_u64, [])
+                if trace_enabled {
+                    seq += 1u64
+                    let fate = if committed { "committed" } else { "eio_fenced" }
+                    events.push(bsim.TraceEvent { seq, step: step_no, t_ns, kind: "client_op", tag: "commit", summary: "p${pair_idx}:v=${v}", deliver_at_ns: t_ns, fate, state_after: "lsn=${eng.lsn},kv=(${eng.get(0u16)},${eng.get(1u16)},${eng.get(2u16)},${eng.get(3u16)})" })
+                }
+                put_opt_engine(mut eng_slot, move eng)
+            } else if op == 1u64 {
+                let ckpt_ok = try { eng.checkpoint()?; true } catch { std.sys.IoError { .. } => false }
+                let _ = rt.sometimes("checkpointed", ckpt_ok)
+                digest.record(step_no, t_ns, bsim.DIGEST_CLIENT_OP, 0u16, 0u16, 10u16, if ckpt_ok { 1u64 } else { 0u64 }, [])
+                if trace_enabled {
+                    seq += 1u64
+                    let fate = if ckpt_ok { "checkpointed" } else { "eio_fenced" }
+                    events.push(bsim.TraceEvent { seq, step: step_no, t_ns, kind: "client_op", tag: "checkpoint", summary: "base_lsn=${eng.base_lsn}", deliver_at_ns: t_ns, fate, state_after: "lsn=${eng.lsn}" })
+                }
+                put_opt_engine(mut eng_slot, move eng)
+            } else if op == 2u64 {
+                // Close old fd BEFORE power cut & reopen so SimFs fd reuse can never close the new handle.
+                eng.close()
+                disk_mux.with(|mut st: bsim.ClusterDiskState| {
+                    st.crash_from_tape(0u64, mut t)
+                    st.set_faults(0u64, recovery_faults)
+                })
+                let reopened: Result<Engine, std.sys.IoError> = try { .Ok(Engine.open(mutants)?) } catch { e => .Err(e) }
+                disk_mux.with(|mut st: bsim.ClusterDiskState| {
+                    st.set_faults(0u64, active_faults)
+                })
+                match move reopened {
+                    .Err(_) => {
+                        digest.record(step_no, t_ns, bsim.DIGEST_NODE_CRASH, 0u16, 0u16, 2u16, 0u64, [])
+                        failed = .Some(verify.Check.fail("recover", .Custom("wal_reopen_failed"), "reopen failed after power cut"))
+                        t.mark(0u64, s0)
+                        break
+                    },
+                    .Ok(fresh) => {
+                        let p0a = fresh.get(1u16)
+                        let p0b = fresh.get(2u16)
+                        let p1a = fresh.get(3u16)
+                        let p1b = fresh.get(0u16)
+                        put_opt_engine(mut eng_slot, move fresh)
+                        recovered_once = true
+                        let _ = rt.sometimes("recovered", true)
+                        digest.record(step_no, t_ns, bsim.DIGEST_NODE_REBOOT, 0u16, 0u16, 2u16, (p0a.to_u64() << 32u64) | (p0b.to_u64() << 16u64) | p1a.to_u64(), [])
+                        if trace_enabled {
+                            seq += 1u64
+                            events.push(bsim.TraceEvent { seq, step: step_no, t_ns, kind: "disk_crash", tag: "power_cut", summary: "expect>=(${last_committed[0]},${last_committed[1]})", deliver_at_ns: t_ns, fate: "recovered", state_after: "p0=(${p0a},${p0b}),p1=(${p1a},${p1b})" })
+                        }
+                        if !pair_atomic(p0a, p0b) || !pair_atomic(p1a, p1b) {
+                            failed = .Some(verify.Check.fail("wal", .Custom("atomicity"), "torn batch applied: p0=(${p0a},${p0b}) p1=(${p1a},${p1b})"))
+                            t.mark(0u64, s0)
+                            break
+                        }
+                        if p0a < last_committed[0] || p1a < last_committed[1] {
+                            failed = .Some(verify.Check.fail("wal", .Custom("durability"), "committed value lost: got (${p0a},${p1a}), expected >= (${last_committed[0]},${last_committed[1]})"))
+                            t.mark(0u64, s0)
+                            break
+                        }
+                        // If a write whose sync returned EIO survived crash recovery cleanly, it is now durable and must not regress later.
+                        if p0a > last_committed[0] { last_committed[0] = p0a }
+                        if p1a > last_committed[1] { last_committed[1] = p1a }
+                    },
+                }
+            } else {
+                // Simulate power loss mid-write (before `Fs.sync`) only when engine is not fenced.
+                let v = next_v
+                next_v += 1u16
+                if !eng.fenced {
+                    let frame = encode_wal_frame(eng.lsn + 1u64, TxBatch { key_a: ka, val_a: v, key_b: kb, val_b: v + PAIR_VAL_OFFSET })
+                    let _ = try {
+                        let _ = std.sys.Fs.write_at(eng.wal_fd, eng.wal_end, frame.view_of())?
+                        true
+                    } catch {
+                        std.sys.IoError { .. } => false,
+                    }
+                }
+                eng.close()
+                disk_mux.with(|mut st: bsim.ClusterDiskState| {
+                    st.crash_from_tape(0u64, mut t)
+                    st.set_faults(0u64, recovery_faults)
+                })
+                let reopened: Result<Engine, std.sys.IoError> = try { .Ok(Engine.open(mutants)?) } catch { e => .Err(e) }
+                disk_mux.with(|mut st: bsim.ClusterDiskState| {
+                    st.set_faults(0u64, active_faults)
+                })
+                match move reopened {
+                    .Err(_) => {
+                        digest.record(step_no, t_ns, bsim.DIGEST_NODE_CRASH, 0u16, 0u16, 3u16, 0u64, [])
+                        failed = .Some(verify.Check.fail("recover", .Custom("wal_reopen_failed"), "reopen failed after dirty tear"))
+                        t.mark(0u64, s0)
+                        break
+                    },
+                    .Ok(fresh) => {
+                        let p0a = fresh.get(1u16)
+                        let p0b = fresh.get(2u16)
+                        let p1a = fresh.get(3u16)
+                        let p1b = fresh.get(0u16)
+                        put_opt_engine(mut eng_slot, move fresh)
+                        recovered_once = true
+                        let _ = rt.sometimes("recovered", true)
+                        digest.record(step_no, t_ns, bsim.DIGEST_NODE_REBOOT, 0u16, 0u16, 3u16, (p0a.to_u64() << 32u64) | (p0b.to_u64() << 16u64) | p1a.to_u64(), [])
+                        if trace_enabled {
+                            seq += 1u64
+                            events.push(bsim.TraceEvent { seq, step: step_no, t_ns, kind: "disk_crash", tag: "dirty_tear", summary: "unflushed p${pair_idx}:v=${v}", deliver_at_ns: t_ns, fate: "recovered", state_after: "p0=(${p0a},${p0b}),p1=(${p1a},${p1b})" })
+                        }
+                        if !pair_atomic(p0a, p0b) || !pair_atomic(p1a, p1b) {
+                            failed = .Some(verify.Check.fail("wal", .Custom("atomicity"), "torn dirty tail applied: p0=(${p0a},${p0b}) p1=(${p1a},${p1b})"))
+                            t.mark(0u64, s0)
+                            break
+                        }
+                        if p0a < last_committed[0] || p1a < last_committed[1] {
+                            failed = .Some(verify.Check.fail("wal", .Custom("durability"), "committed value lost after tear: got (${p0a},${p1a}), expected >= (${last_committed[0]},${last_committed[1]})"))
+                            t.mark(0u64, s0)
+                            break
+                        }
+                        // If an unsynced write survived crash recovery cleanly, it is now durable and must not regress later.
+                        if p0a > last_committed[0] { last_committed[0] = p0a }
+                        if p1a > last_committed[1] { last_committed[1] = p1a }
+                    },
+                }
+            }
+            t.mark(0u64, s0)
+        }
+        let final_check: verify.Check = match failed {
+            .Some(chk) => chk,
+            .None => {
+                let end_eng = std.mem.replace<Option<Engine>>(mut eng_slot, .None)
+                if move end_eng is .Some(eng) {
+                    let p0a = eng.get(1u16)
+                    let p0b = eng.get(2u16)
+                    let p1a = eng.get(3u16)
+                    let p1b = eng.get(0u16)
+                    eng.close()
+                    let _ = rt.always("kv_atomic_end", pair_atomic(p0a, p0b) && pair_atomic(p1a, p1b))
+                    let _ = rt.always("kv_durable_end", p0a >= last_committed[0] && p1a >= last_committed[1])
+                }
+                verify.Check.Pass
+            },
+        }
+        if trace_enabled {
+            let fail_sum = match final_check {
+                .Fail { op, kind, detail } => bsim.FailureSummary {
+                    id: "${suite} ${op} ${kind.text()}",
+                    kind: kind.text(),
+                    at_step: last_step,
+                    at_ns: last_step * 1_000_000u64,
+                    detail: detail.clone(),
+                },
+                .Pass | .Reject => bsim.FailureSummary {},
+            }
+            artifact_out = .Some(bsim.ReplayArtifact {
+                schema: bsim.REPLAY_SCHEMA,
+                scenario: "wal",
+                suite: suite.clone(),
+                run_digest_blake3: digest.finish_hex(),
+                failure: fail_sum,
+                cluster: bsim.ClusterSummary {
+                    nodes: [bsim.NodeSummary { id: 0u16, name: "wal0" }],
+                    swarm_mask_hex: "0x0",
+                    mutant: wal_mutant_label(mutants),
+                    max_steps,
+                },
+                events: move events,
+                partitions: [],
+                linear: bsim.LinearSummary {},
+            })
+        }
+        final_check
+    }
+}
+
+priv fn run_wal_trial(
+    suite: str,
+    mutants: Mutants,
+    max_steps: u64,
+    trace_enabled: bool,
+    mut t: std.Tape,
+    mut rt: verify.ReachTracker,
+    mut artifact_out: Option<bsim.ReplayArtifact>,
+) -> verify.Check {
+    let planned = t.uint_span(4u64, max_steps)
+    let eio_at = t.pick(12u64)
+    let boot_faults = std.sim.SimFsFaults {
+        eio_at: 0u64,
+        space: 0u64,
+        drop_dirty_on_sync_eio: true,
+        subsector_tear: true,
+    }
+    let disk_mux = std.sync.Mutex.new<bsim.ClusterDiskState>(
+        bsim.ClusterDiskState.new(1u64, boot_faults),
+    )
+    defer { let _ = std.sync.Mutex.into_inner<bsim.ClusterDiskState>(move disk_mux) }
+    run_wal_trial_on(suite, disk_mux, mutants, max_steps, planned, eio_at, trace_enabled, mut t, mut rt, mut artifact_out)
+}
+
+/// Runs a tape-driven multi-transaction crash/recovery campaign for `mutants`.
+/// Uses `ClusterDisk` over `std.sim.SimFs` (native execution, matching `std.sim.SimDisk`).
+pub fn run_campaign(
+    suite: str,
+    mutants: Mutants,
+    options: verify.CampaignOptions,
+) -> verify.Proof<verify.StepFrame> {
+    let reach = verify.ReachTracker.new()
+    reach.expect(.Sometimes, "committed")
+    reach.expect(.Sometimes, "checkpointed")
+    reach.expect(.Sometimes, "recovered")
+    reach.expect(.Sometimes, "committed_after_recovery")
+    verify.simulate_with(suite, options, mut reach, |mut t: std.Tape, mut rt: verify.ReachTracker| -> verify.Check {
+        let unused: Option<bsim.ReplayArtifact> = .None
+        run_wal_trial(suite, mutants, options.max_steps, false, mut t, mut rt, mut unused)
+    })
+}
+
+/// Strictly replays a saved WAL `bt1_` token with tracing enabled and produces a `.bsim.json` artifact.
+pub fn capture_trace_from_token(
+    mutants: Mutants,
+    max_steps: u64,
+    token: str,
+) -> Result<bsim.ReplayArtifact, str> {
+    let rp = try { std.tape.decode_token(token)? } catch {
+        std.Malformed { at } => return .Err("malformed bt1 token at byte ${at}"),
+        std.Overflow { .. } => return .Err("overflow decoding bt1 token"),
+    }
+    let limit = rp.draws.len()
+    let t = std.Tape.replaying_strict(rp.draws)
+    t.set_draw_limit(if limit > 0u64 { limit } else { 1u64 })
+    let rt = verify.ReachTracker.new()
+    let out: Option<bsim.ReplayArtifact> = .None
+    let _ = run_wal_trial(rp.suite, mutants, max_steps, true, mut t, mut rt, mut out)
+    if std.tape.check_exact(t) is .Some(why) {
+        return .Err("strict replay drift: ${why}")
+    }
+    match move out {
+        .Some(art) => {
+            art.seed = rp.seed
+            art.bt1_token = token.clone()
+            .Ok(move art)
+        },
+        .None => .Err("wal trace capture returned no artifact"),
+    }
+}

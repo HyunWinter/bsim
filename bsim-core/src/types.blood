@@ -1,0 +1,202 @@
+/// Core domain identifiers, event ordering keys, fault configuration, and O(1) partition matrix.
+namespace bsim
+
+/// Stable node identifier in a simulated cluster (`0..max_nodes`).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct NodeId {
+    pub raw: u16,
+}
+
+/// Stable timer handle issued by `NodeNet.set_timer`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct TimerId {
+    pub raw: u64,
+}
+
+/// Stable message identifier issued by `NodeNet.send_bytes`.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct MsgId {
+    pub raw: u64,
+}
+
+/// Event priority tier for deterministic tie-breaking at identical `deliver_at_ns`.
+pub const PRIORITY_REBOOT: u8 = 2u8
+pub const PRIORITY_TIMER: u8 = 3u8
+pub const PRIORITY_MESSAGE: u8 = 4u8
+
+/// Total-order key for the discrete event queue.
+/// Uniqueness of `seq` guarantees zero tie-breaking ambiguity across platforms.
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct EventKey {
+    pub deliver_at_ns: u64,
+    pub priority: u8,
+    pub seq: u64,
+}
+
+/// Pure data payload carried by one scheduled event (no stored closures).
+pub enum SimEventBody {
+    DeliverMsg { msg_id: MsgId, from: NodeId, to: NodeId, tag: u16, payload: Vec<u8> },
+    TimerFire { node: NodeId, timer_id: TimerId, kind: u16, incarnation: u64, local_due_mono_ns: u64 = 0u64 },
+    NodeReboot { node: NodeId },
+}
+
+/// One queued discrete event ordered strictly by `EventKey`.
+pub struct ScheduledEvent {
+    pub key: EventKey,
+    pub body: SimEventBody,
+}
+
+impl std.Eq for ScheduledEvent {
+    fn eq(a: ScheduledEvent, b: ScheduledEvent) -> bool {
+        a.key == b.key
+    }
+}
+
+impl std.Ord for ScheduledEvent {
+    fn cmp(a: ScheduledEvent, b: ScheduledEvent) -> std.Ordering {
+        std.Ord.cmp(a.key, b.key)
+    }
+
+    fn unordered(_v: ScheduledEvent) -> bool {
+        false
+    }
+}
+
+/// Swarm fault axis indices (0..7) mapped onto `verify.SwarmMask`.
+pub const AXIS_DROP: u64 = 0u64
+pub const AXIS_DUP: u64 = 1u64
+pub const AXIS_SPIKE: u64 = 2u64
+pub const AXIS_PARTITION: u64 = 3u64
+pub const AXIS_CRASH: u64 = 4u64
+pub const AXIS_DISK_TEAR: u64 = 5u64
+pub const AXIS_CLOCK_DRIFT: u64 = 6u64
+pub const FAULT_AXIS_COUNT: u64 = 7u64
+
+/// Network, node, clock, and disk fault knobs.
+/// Every tape-driven choice maps `0` to the healthy path so `ShrinkCursor` removes unneeded faults.
+pub struct ClusterFaults {
+    pub drop_one_in: u64 = 0u64,
+    pub dup_one_in: u64 = 0u64,
+    pub base_delay_ns: u64 = 1_000_000u64,
+    pub jitter_ns: u64 = 8_000_000u64,
+    pub spike_one_in: u64 = 0u64,
+    pub spike_max_ns: u64 = 250_000_000u64,
+    pub reboot_min_ns: u64 = 5_000_000u64,
+    pub reboot_max_ns: u64 = 110_000_000u64,
+    pub max_drift_ppm: i32 = 250i32,
+    pub disk_faults: std.sim.SimFsFaults = std.sim.SimFsFaults { eio_at: 0, space: 0 },
+}
+
+/// Maximum nodes supported by the O(1) bitmask `PartitionMatrix`.
+pub const MAX_CLUSTER_NODES: u64 = 64u64
+
+/// Directed asymmetric partition matrix stored as one `u64` bitmask per sender node.
+/// Bit `to` in `blocked[from]` is `1` when traffic `from -> to` is blocked.
+/// Pre-sized at boot for zero heap allocations on hot lookup and toggle paths.
+pub struct PartitionMatrix {
+    priv node_count: u64,
+    priv blocked: Vec<u64>,
+}
+
+/// Constructs a fully connected (unpartitioned) matrix for `node_count` nodes (`<= 64`).
+pub fn PartitionMatrix.new(node_count: u64) -> PartitionMatrix requires node_count <= MAX_CLUSTER_NODES {
+    let blocked: Vec<u64> = Vec.with_capacity<u64>(node_count)
+    for _ in 0..node_count {
+        blocked.push(0u64)
+    }
+    PartitionMatrix { node_count, blocked }
+}
+
+/// Whether directed traffic `from -> to` is currently partitioned.
+pub fn PartitionMatrix.is_blocked(m: PartitionMatrix, from: NodeId, to: NodeId) -> bool {
+    let f = from.raw.to_u64()
+    let t = to.raw.to_u64()
+    if f >= m.node_count || t >= m.node_count { return false }
+    (m.blocked[f] & (1u64 << t)) != 0u64
+}
+
+/// Blocks directed traffic `from -> to`.
+pub fn PartitionMatrix.block(mut m: PartitionMatrix, from: NodeId, to: NodeId) {
+    let f = from.raw.to_u64()
+    let t = to.raw.to_u64()
+    if f >= m.node_count || t >= m.node_count || f == t { return }
+    m.blocked[f] = m.blocked[f] | (1u64 << t)
+}
+
+/// Heals directed traffic `from -> to`.
+pub fn PartitionMatrix.heal(mut m: PartitionMatrix, from: NodeId, to: NodeId) {
+    let f = from.raw.to_u64()
+    let t = to.raw.to_u64()
+    if f >= m.node_count || t >= m.node_count { return }
+    m.blocked[f] = m.blocked[f] & ((1u64 << t) ^ std.u64.MAX)
+}
+
+/// Toggles directed traffic `from -> to` (or both directions symmetrically when `bidirectional` is true).
+/// When `bidirectional` is true, heals both directions iff BOTH `from -> to` and `to -> from` are
+/// already blocked; otherwise blocks both directions (direction-independent).
+/// Returns whether `from -> to` is blocked after the toggle (`false` for invalid or self edges).
+pub fn PartitionMatrix.toggle(mut m: PartitionMatrix, from: NodeId, to: NodeId, bidirectional: bool) -> bool {
+    let f = from.raw.to_u64()
+    let t = to.raw.to_u64()
+    if f >= m.node_count || t >= m.node_count || f == t { return false }
+    if bidirectional {
+        if m.is_blocked(from, to) && m.is_blocked(to, from) {
+            m.heal(from, to)
+            m.heal(to, from)
+            false
+        } else {
+            m.block(from, to)
+            m.block(to, from)
+            true
+        }
+    } else if m.is_blocked(from, to) {
+        m.heal(from, to)
+        false
+    } else {
+        m.block(from, to)
+        true
+    }
+}
+
+/// Symmetrically isolates `node` from every other node in the cluster (Jepsen `partition-one`).
+pub fn PartitionMatrix.isolate(mut m: PartitionMatrix, node: NodeId) {
+    if node.raw.to_u64() >= m.node_count { return }
+    for i in 0..m.node_count {
+        let peer = NodeId { raw: i.to_u16() }
+        if peer != node {
+            m.block(node, peer)
+            m.block(peer, node)
+        }
+    }
+}
+
+/// Partitions the cluster into two internally connected groups: `node_count / 2` nodes starting
+/// at `pivot` (minority) vs the remaining nodes (majority) — standard Jepsen `partition-halves`.
+/// Heals any prior partition edges first so both groups are internally connected.
+pub fn PartitionMatrix.split_halves(mut m: PartitionMatrix, pivot: u64) {
+    if m.node_count < 2u64 { return }
+    m.heal_all()
+    let half = m.node_count / 2u64
+    let start = pivot % m.node_count
+    let in_minor: u64 = 0u64
+    for k in 0..half {
+        let idx = (start + k) % m.node_count
+        in_minor = in_minor | (1u64 << idx)
+    }
+    for i in 0..m.node_count {
+        let i_minor = (in_minor & (1u64 << i)) != 0u64
+        for j in 0..m.node_count {
+            let j_minor = (in_minor & (1u64 << j)) != 0u64
+            if i_minor != j_minor {
+                m.block(NodeId { raw: i.to_u16() }, NodeId { raw: j.to_u16() })
+            }
+        }
+    }
+}
+
+/// Heals every partition edge in the matrix without reallocating.
+pub fn PartitionMatrix.heal_all(mut m: PartitionMatrix) {
+    for i in 0..m.node_count {
+        m.blocked[i] = 0u64
+    }
+}

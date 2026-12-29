@@ -1,0 +1,713 @@
+/// Discrete-event cluster world, `NodeNet`/`SimProbe` services, and zero-slip tape fault injector.
+///
+/// Uses an Outbox-Drain boundary so node handlers never lock `std.Tape` or `verify.ReachTracker`:
+/// node code calls `NodeNet`, `SimProbe`, and `std.sys.Fs` via `needs`/`provide`,
+/// and `ClusterWorld.drain_outbox` applies tape-driven network faults and merges reachability hits
+/// deterministically immediately after each handler returns.
+namespace bsim
+
+/// Protocol node networking and timer service (shared between simulation and production layers).
+pub service NodeNet {
+    fn peers() -> Vec<NodeId>;
+    fn send_bytes(to: NodeId, tag: u16, payload: [u8]) -> MsgId;
+    fn set_timer(delay_ns: u64, kind: u16) -> TimerId;
+    fn cancel_timer(id: TimerId);
+}
+
+/// White-box reachability assertions (`ReachTracker`).
+pub service SimProbe {
+    fn sometimes(name: str, cond: bool);
+}
+
+/// Outbound message buffered during one node handler invocation.
+pub struct OutboxMsg {
+    pub msg_id: MsgId,
+    pub from: NodeId,
+    pub to: NodeId,
+    pub tag: u16,
+    pub payload: Vec<u8>,
+}
+
+/// Outbound timer buffered during one node handler invocation.
+@derive(Copy, Eq)
+pub struct OutboxTimer {
+    pub node: NodeId,
+    pub timer_id: TimerId,
+    pub delay_ns: u64,
+    pub kind: u16,
+}
+
+/// Outbound timer cancellation buffered during one node handler invocation.
+@derive(Copy, Eq)
+pub struct OutboxCancel {
+    pub owner: NodeId,
+    pub timer_id: TimerId,
+}
+
+/// Shared network outbox state backing `ClusterNet`.
+pub struct NetOutboxState {
+    pub active_node: NodeId,
+    pub node_count: u64,
+    pub next_msg_id: u64,
+    pub next_timer_id: u64,
+    pub msgs: Vec<OutboxMsg>,
+    pub timers: Vec<OutboxTimer>,
+    pub cancels: Vec<OutboxCancel>,
+}
+
+/// Creates a fresh outbox for `node_count` nodes.
+pub fn NetOutboxState.new(node_count: u64) -> NetOutboxState {
+    NetOutboxState {
+        active_node: NodeId { raw: 0u16 },
+        node_count,
+        next_msg_id: 1u64,
+        next_timer_id: 1u64,
+        msgs: Vec.with_capacity<OutboxMsg>(16u64),
+        timers: Vec.with_capacity<OutboxTimer>(8u64),
+        cancels: Vec.with_capacity<OutboxCancel>(8u64),
+    }
+}
+
+/// `NodeNet` layer capturing outbound messages and timers into `mux`.
+pub layer ClusterNet(mux: std.sync.Mutex<NetOutboxState>): NodeNet {
+    fn peers() -> Vec<NodeId> {
+        let out: Vec<NodeId> = []
+        mux.with(|mut st: NetOutboxState| {
+            for i in 0..st.node_count {
+                let id = NodeId { raw: i.to_u16() }
+                if id != st.active_node {
+                    out.push(id)
+                }
+            }
+        })
+        out
+    }
+    fn send_bytes(to: NodeId, tag: u16, payload: [u8]) -> MsgId {
+        mux.with(|mut st: NetOutboxState| -> MsgId {
+            let msg_id = MsgId { raw: st.next_msg_id }
+            st.next_msg_id += 1u64
+            st.msgs.push(OutboxMsg { msg_id, from: st.active_node, to, tag, payload: std.slice.to_vec<u8>(payload) })
+            msg_id
+        })
+    }
+    fn set_timer(delay_ns: u64, kind: u16) -> TimerId {
+        mux.with(|mut st: NetOutboxState| -> TimerId {
+            let timer_id = TimerId { raw: st.next_timer_id }
+            st.next_timer_id += 1u64
+            st.timers.push(OutboxTimer { node: st.active_node, timer_id, delay_ns, kind })
+            timer_id
+        })
+    }
+    fn cancel_timer(id: TimerId) {
+        mux.with(|mut st: NetOutboxState| {
+            st.cancels.push(OutboxCancel { owner: st.active_node, timer_id: id })
+        })
+    }
+}
+
+/// One reachability observation buffered during a node handler invocation.
+pub enum ProbeRecord {
+    Sometimes { name: str, cond: bool },
+}
+
+/// Shared probe outbox state backing `ClusterProbe`.
+pub struct ProbeOutboxState {
+    pub records: Vec<ProbeRecord>,
+}
+
+/// Creates a fresh probe outbox.
+pub fn ProbeOutboxState.new() -> ProbeOutboxState {
+    ProbeOutboxState {
+        records: Vec.with_capacity<ProbeRecord>(16u64),
+    }
+}
+
+/// `SimProbe` layer capturing reachability hits.
+pub layer ClusterProbe(mux: std.sync.Mutex<ProbeOutboxState>): SimProbe {
+    fn sometimes(name: str, cond: bool) {
+        mux.with(|mut st: ProbeOutboxState| {
+            st.records.push(ProbeRecord.Sometimes { name: name.clone(), cond })
+        })
+    }
+}
+
+/// Active directed partition start timestamp for closing spans on heal or run completion.
+@derive(Copy, Eq)
+priv struct OpenPartition {
+    priv from: u16,
+    priv to: u16,
+    priv start_ns: u64,
+    priv asymmetric: bool,
+}
+
+/// Complete deterministic cluster runtime shared across protocols.
+/// All non-determinism flows exclusively through an explicit `mut std.Tape`.
+pub struct ClusterWorld {
+    pub node_count: u64,
+    pub faults: ClusterFaults,
+    pub swarm: verify.SwarmMask,
+    pub step: u64,
+    pub true_ns: u64,
+    pub alive: Vec<bool>,
+    pub incarnations: Vec<u64>,
+    pub partitions: PartitionMatrix,
+    pub queue: EventQueue,
+    pub digest: RunDigest,
+    pub trace_enabled: bool,
+    pub trace_seq: u64,
+    pub trace_events: Vec<TraceEvent>,
+    pub partition_spans: Vec<PartitionSpan>,
+    priv open_partitions: Vec<OpenPartition>,
+    priv live_timers: std.Map<u64, u16>,
+    pub clocks: Vec<NodeClockState>,
+    pub disk_mux: std.sync.Mutex<ClusterDiskState>,
+    pub net_mux: std.sync.Mutex<NetOutboxState>,
+    pub probe_mux: std.sync.Mutex<ProbeOutboxState>,
+}
+
+/// Constructs a clean `ClusterWorld` for `node_count` nodes with explicit fault policy and swarm mask.
+pub fn ClusterWorld.new(
+    node_count: u64,
+    move faults: ClusterFaults,
+    swarm: verify.SwarmMask,
+    max_in_flight: u64,
+    trace_enabled: bool,
+) -> ClusterWorld requires node_count >= 1u64 && node_count <= MAX_CLUSTER_NODES && max_in_flight >= 1u64 {
+    let alive: Vec<bool> = Vec.with_capacity<bool>(node_count)
+    let incarnations: Vec<u64> = Vec.with_capacity<u64>(node_count)
+    let clocks: Vec<NodeClockState> = Vec.with_capacity<NodeClockState>(node_count)
+    for _ in 0..node_count {
+        alive.push(true)
+        incarnations.push(0u64)
+        clocks.push(NodeClockState {})
+    }
+    let disk_mux = std.sync.Mutex.new<ClusterDiskState>(ClusterDiskState.new(node_count, faults.disk_faults))
+    let net_mux = std.sync.Mutex.new<NetOutboxState>(NetOutboxState.new(node_count))
+    let probe_mux = std.sync.Mutex.new<ProbeOutboxState>(ProbeOutboxState.new())
+    ClusterWorld {
+        node_count,
+        faults,
+        swarm,
+        step: 0u64,
+        true_ns: 0u64,
+        alive,
+        incarnations,
+        partitions: PartitionMatrix.new(node_count),
+        queue: EventQueue.with_capacity(max_in_flight),
+        digest: RunDigest.new(),
+        trace_enabled,
+        trace_seq: 0u64,
+        trace_events: [],
+        partition_spans: [],
+        open_partitions: [],
+        live_timers: std.Map.new<u64, u16>(),
+        clocks,
+        disk_mux,
+        net_mux,
+        probe_mux,
+    }
+}
+
+/// Releases all linear `Mutex` handles owned by `w`.
+pub fn ClusterWorld.close(move w: ClusterWorld) {
+    let ClusterWorld { disk_mux, net_mux, probe_mux, .. } = move w
+    let _ = std.sync.Mutex.into_inner<ClusterDiskState>(move disk_mux)
+    let _ = std.sync.Mutex.into_inner<NetOutboxState>(move net_mux)
+    let _ = std.sync.Mutex.into_inner<ProbeOutboxState>(move probe_mux)
+}
+
+/// Sets the active node across `ClusterDisk` and `ClusterNet`.
+pub fn ClusterWorld.select_node(mut w: ClusterWorld, node: NodeId) {
+    let idx = node.raw.to_u64()
+    if idx >= w.node_count { return }
+    w.disk_mux.with(|mut st: ClusterDiskState| {
+        st.active = idx
+    })
+    w.net_mux.with(|mut st: NetOutboxState| {
+        st.active_node = node
+    })
+}
+
+/// Advances global virtual time monotonically to `target_ns`.
+pub fn ClusterWorld.advance_to(mut w: ClusterWorld, target_ns: u64) {
+    if target_ns > w.true_ns {
+        w.true_ns = target_ns
+    }
+}
+
+/// Applies per-node clock drift in ppm (preserving monotonicity), reschedules queued timers for `node`,
+/// and hashes the event.
+pub fn ClusterWorld.set_node_drift(mut w: ClusterWorld, node: NodeId, drift_ppm: i32) {
+    let idx = node.raw.to_u64()
+    if idx >= w.node_count { return }
+    let now = w.true_ns
+    let updated_clk: Option<NodeClockState> = if idx < w.clocks.len() {
+        let cur = w.clocks[idx]
+        cur.set_drift(now, drift_ppm)
+        w.clocks[idx] = cur
+        .Some(cur)
+    } else {
+        .None
+    }
+    let dropped: Vec<(TimerId, u16)> = if updated_clk is .Some(clk) {
+        w.queue.reschedule_node_timers(node, now, clk)
+    } else {
+        []
+    }
+    w.digest.record(w.step, w.true_ns, DIGEST_CLOCK_DRIFT, node.raw, 0u16, 0u16, drift_ppm.to_i64().to_u64(), [])
+    if w.trace_enabled {
+        w.push_trace("clock_drift", 0u64, node.raw, node.raw, "drift", "drift_ppm=${drift_ppm}", w.true_ns, "applied", "")
+    }
+    for d in dropped {
+        let tid = d.0
+        let kind = d.1
+        let _ = w.live_timers.remove(tid.raw)
+        w.digest.record(w.step, w.true_ns, DIGEST_TIMER_DROP, node.raw, node.raw, kind, tid.raw, [])
+        if w.trace_enabled {
+            w.push_trace("timer_drop", tid.raw, node.raw, node.raw, "kind:${kind}", "clock_stopped", w.true_ns, "clock_stopped", "")
+        }
+    }
+}
+
+/// Consumes a popped `TimerFire` event: removes it from `live_timers` (verifying owner first),
+/// rejects cancelled or stale pre-crash incarnations, and returns `true` iff it fires.
+pub fn ClusterWorld.consume_timer(mut w: ClusterWorld, node: NodeId, timer_id: TimerId, incarnation: u64) -> bool {
+    let owner_ok = match w.live_timers.get_view(timer_id.raw) {
+        .Some(owner) => owner == node.raw,
+        .None => false,
+    }
+    if !owner_ok { return false }
+    let _ = w.live_timers.remove(timer_id.raw)
+    let idx = node.raw.to_u64()
+    idx < w.node_count && w.alive[idx] && incarnation == w.incarnations[idx]
+}
+
+/// Appends one structured timeline event when `trace_enabled` is true.
+pub fn ClusterWorld.push_trace(
+    mut w: ClusterWorld,
+    kind: str,
+    msg_id: u64,
+    from: u16,
+    to: u16,
+    tag: str,
+    summary: str,
+    deliver_at_ns: u64,
+    fate: str,
+    state_after: str,
+) {
+    if !w.trace_enabled { return }
+    w.trace_seq += 1u64
+    w.trace_events.push(TraceEvent {
+        seq: w.trace_seq,
+        step: w.step,
+        t_ns: w.true_ns,
+        kind: kind.clone(),
+        msg_id,
+        from,
+        to,
+        tag: tag.clone(),
+        summary: summary.clone(),
+        deliver_at_ns,
+        fate: fate.clone(),
+        state_after: state_after.clone(),
+    })
+}
+
+/// Computes network delivery delay from jitter pick (`0` = base, `1` = base + jitter/2, `2` = base + jitter)
+/// and spike indicator (`spike_hit` only fires when `AXIS_SPIKE` is enabled and `spike_max_ns > 0`).
+priv fn delay_from_draws(f: ClusterFaults, swarm: verify.SwarmMask, jitter_pick: u64, spike_hit: bool) -> u64 {
+    if spike_hit && swarm.enabled(AXIS_SPIKE) && f.spike_max_ns > 0u64 {
+        return f.base_delay_ns.saturating_add(f.spike_max_ns)
+    }
+    if jitter_pick == 0u64 {
+        f.base_delay_ns
+    } else if jitter_pick == 1u64 {
+        f.base_delay_ns.saturating_add(f.jitter_ns / 2u64)
+    } else {
+        f.base_delay_ns.saturating_add(f.jitter_ns)
+    }
+}
+
+/// Evaluates a `1 / one_in` fault trigger where draw `0` is always healthy for shrinking.
+priv fn fault_hit(one_in: u64, draw: u64) -> bool {
+    one_in == 1u64 || (one_in > 1u64 && draw == 1u64)
+}
+
+priv fn ClusterWorld.flush_cancels(mut w: ClusterWorld, cancels: [OutboxCancel]) {
+    for c in cancels {
+        let ci = c.owner.raw.to_u64()
+        if ci >= w.node_count || !w.alive[ci] { continue }
+        let matched = match w.live_timers.get_view(c.timer_id.raw) {
+            .Some(owner) => owner == c.owner.raw,
+            .None => false,
+        }
+        if matched {
+            let _ = w.live_timers.remove(c.timer_id.raw)
+        }
+    }
+}
+
+/// Drains buffered outbound messages, timers, cancels, and reachability probes after a node step.
+/// Uses Conjecture zero-slip fixed 6-slot draws per sent message (`[drop, dup, jitter, spike, dup_jitter, dup_spike]`).
+pub fn ClusterWorld.drain_outbox(mut w: ClusterWorld, mut t: std.Tape, mut rt: verify.ReachTracker) {
+    let msgs: Vec<OutboxMsg> = []
+    let timers: Vec<OutboxTimer> = []
+    let cancels: Vec<OutboxCancel> = []
+    w.net_mux.with(|mut st: NetOutboxState| {
+        if !st.msgs.is_empty() {
+            msgs = std.mem.replace<Vec<OutboxMsg>>(mut st.msgs, Vec.with_capacity<OutboxMsg>(16u64))
+        }
+        if !st.timers.is_empty() {
+            timers = std.mem.replace<Vec<OutboxTimer>>(mut st.timers, Vec.with_capacity<OutboxTimer>(8u64))
+        }
+        if !st.cancels.is_empty() {
+            cancels = std.mem.replace<Vec<OutboxCancel>>(mut st.cancels, Vec.with_capacity<OutboxCancel>(8u64))
+        }
+    })
+    let now = w.true_ns
+    for tm in timers {
+        let ni = tm.node.raw.to_u64()
+        if ni >= w.node_count || !w.alive[ni] { continue }
+        let inc = w.incarnations[ni]
+        let (due, local_due_mono_ns) = if ni < w.clocks.len() {
+            let clk = w.clocks[ni]
+            let start_mono = clk.mono_at(now)
+            (clk.true_ns_for_local_delay(now, tm.delay_ns), start_mono.saturating_add(tm.delay_ns))
+        } else {
+            let target = now.saturating_add(tm.delay_ns)
+            (target, target)
+        }
+        if due == std.u64.MAX {
+            w.digest.record(w.step, w.true_ns, DIGEST_TIMER_DROP, tm.node.raw, tm.node.raw, tm.kind, tm.timer_id.raw, [])
+            if w.trace_enabled {
+                w.push_trace("timer_drop", tm.timer_id.raw, tm.node.raw, tm.node.raw, "kind:${tm.kind}", "clock_stopped", w.true_ns, "clock_stopped", "")
+            }
+            continue
+        }
+        if !w.queue.can_push_timer() {
+            // Cold path: flush matching cancels for already-queued timers before pruning zombies so
+            // same-step `cancel(old); set(new)` never overflows at `max_in_flight`.
+            w.flush_cancels(cancels.view_of())
+            w.queue.prune_dead_timers(w.live_timers, w.incarnations)
+        }
+        if !w.queue.can_push_timer() {
+            w.queue.record_overflow()
+            w.digest.record(w.step, w.true_ns, DIGEST_TIMER_DROP, tm.node.raw, tm.node.raw, tm.kind, tm.timer_id.raw, [])
+            if w.trace_enabled {
+                w.push_trace("timer_drop", tm.timer_id.raw, tm.node.raw, tm.node.raw, "kind:${tm.kind}", "timer_overflow", w.true_ns, "timer_overflow", "")
+            }
+            continue
+        }
+        if w.queue.push(due, PRIORITY_TIMER, SimEventBody.TimerFire {
+            node: tm.node,
+            timer_id: tm.timer_id,
+            kind: tm.kind,
+            incarnation: inc,
+            local_due_mono_ns,
+        }) {
+            w.live_timers.insert(tm.timer_id.raw, tm.node.raw)
+        }
+    }
+    w.flush_cancels(cancels.view_of())
+    for m in move msgs {
+        let fi = m.from.raw.to_u64()
+        if fi < w.node_count && !w.alive[fi] { continue }
+        // Fixed 6-slot network fault tuple: choice 0 on every slot is healthy single delivery at base delay.
+        let drop_span = if w.faults.drop_one_in > 1u64 { w.faults.drop_one_in } else { 2u64 }
+        let dup_span = if w.faults.dup_one_in > 1u64 { w.faults.dup_one_in } else { 2u64 }
+        let spike_span = if w.faults.spike_one_in > 1u64 { w.faults.spike_one_in } else { 2u64 }
+        let drop_draw = t.pick(drop_span)
+        let dup_draw = t.pick(dup_span)
+        let delay_jitter = t.pick(3u64)
+        let spike_draw = t.pick(spike_span)
+        let dup_jitter = t.pick(3u64)
+        let dup_spike_draw = t.pick(spike_span)
+
+        if fi >= w.node_count || m.to.raw.to_u64() >= w.node_count {
+            w.digest.record(w.step, w.true_ns, DIGEST_MSG_DROP, m.from.raw, m.to.raw, m.tag, m.msg_id.raw, [])
+            if w.trace_enabled {
+                w.push_trace("msg_send", m.msg_id.raw, m.from.raw, m.to.raw, "tag:${m.tag}", "", w.true_ns, "dropped", "")
+            }
+            continue
+        }
+
+        let partitioned = w.partitions.is_blocked(m.from, m.to)
+        let dropped = partitioned || (w.swarm.enabled(AXIS_DROP) && fault_hit(w.faults.drop_one_in, drop_draw))
+        let duplicated = !dropped && w.swarm.enabled(AXIS_DUP) && fault_hit(w.faults.dup_one_in, dup_draw)
+
+        if dropped {
+            w.digest.record(w.step, w.true_ns, DIGEST_MSG_DROP, m.from.raw, m.to.raw, m.tag, m.msg_id.raw, [])
+            if w.trace_enabled {
+                let reason = if partitioned { "partitioned" } else { "dropped" }
+                w.push_trace("msg_send", m.msg_id.raw, m.from.raw, m.to.raw, "tag:${m.tag}", "", w.true_ns, reason, "")
+            }
+        } else if !w.queue.can_push_msg() {
+            w.queue.record_overflow()
+            w.digest.record(w.step, w.true_ns, DIGEST_MSG_DROP, m.from.raw, m.to.raw, m.tag, m.msg_id.raw, [])
+            if w.trace_enabled {
+                w.push_trace("msg_send", m.msg_id.raw, m.from.raw, m.to.raw, "tag:${m.tag}", "", w.true_ns, "overflow", "")
+            }
+        } else {
+            let d1 = delay_from_draws(w.faults, w.swarm, delay_jitter, fault_hit(w.faults.spike_one_in, spike_draw))
+            let deliver1 = w.true_ns.saturating_add(d1)
+            w.digest.record(w.step, w.true_ns, DIGEST_MSG_SEND, m.from.raw, m.to.raw, m.tag, deliver1, m.payload.view_of())
+            let dup_payload: Option<Vec<u8>> = if duplicated { .Some(m.payload.clone()) } else { .None }
+            let _ = w.queue.push(deliver1, PRIORITY_MESSAGE, SimEventBody.DeliverMsg {
+                msg_id: m.msg_id,
+                from: m.from,
+                to: m.to,
+                tag: m.tag,
+                payload: move m.payload,
+            })
+            let pushed2 = false
+            let dup_overflow = false
+            let deliver2 = deliver1
+            if move dup_payload is .Some(dp) {
+                let d2 = delay_from_draws(w.faults, w.swarm, dup_jitter, fault_hit(w.faults.spike_one_in, dup_spike_draw))
+                deliver2 = w.true_ns.saturating_add(d2)
+                if w.queue.can_push_msg() {
+                    w.digest.record(w.step, w.true_ns, DIGEST_MSG_SEND, m.from.raw, m.to.raw, m.tag, deliver2, dp.view_of())
+                    pushed2 = w.queue.push(deliver2, PRIORITY_MESSAGE, SimEventBody.DeliverMsg {
+                        msg_id: m.msg_id,
+                        from: m.from,
+                        to: m.to,
+                        tag: m.tag,
+                        payload: move dp,
+                    })
+                } else {
+                    w.queue.record_overflow()
+                    w.digest.record(w.step, w.true_ns, DIGEST_MSG_DROP, m.from.raw, m.to.raw, m.tag, m.msg_id.raw, [])
+                    dup_overflow = true
+                }
+            }
+            if w.trace_enabled {
+                let fate_str = if pushed2 { "duplicated" } else { "delivered" }
+                w.push_trace("msg_send", m.msg_id.raw, m.from.raw, m.to.raw, "tag:${m.tag}", "", deliver1, fate_str, "")
+                if pushed2 {
+                    w.push_trace("msg_send", m.msg_id.raw, m.from.raw, m.to.raw, "tag:${m.tag}", "dup", deliver2, "duplicated", "")
+                } else if dup_overflow {
+                    w.push_trace("msg_send", m.msg_id.raw, m.from.raw, m.to.raw, "tag:${m.tag}", "dup", w.true_ns, "overflow", "")
+                }
+            }
+        }
+    }
+
+    let probes: Vec<ProbeRecord> = []
+    w.probe_mux.with(|mut st: ProbeOutboxState| {
+        if !st.records.is_empty() {
+            probes = std.mem.replace<Vec<ProbeRecord>>(mut st.records, Vec.with_capacity<ProbeRecord>(16u64))
+        }
+    })
+    for rec in move probes {
+        match move rec {
+            .Sometimes { name, cond } => { let _ = rt.sometimes(name, cond) },
+        }
+    }
+}
+
+/// Toggles a directed or symmetric network partition and tracks open directed spans for visualization.
+pub fn ClusterWorld.toggle_partition(mut w: ClusterWorld, from: NodeId, to: NodeId, bidirectional: bool) -> bool {
+    let fi = from.raw.to_u64()
+    let ti = to.raw.to_u64()
+    if from == to || fi >= w.node_count || ti >= w.node_count { return false }
+    let active = w.partitions.toggle(from, to, bidirectional)
+    let aux = (if active { 1u64 } else { 0u64 }) | (if bidirectional { 2u64 } else { 0u64 })
+    w.digest.record(w.step, w.true_ns, DIGEST_PARTITION, from.raw, to.raw, 0u16, aux, [])
+    if w.trace_enabled {
+        let fate = if active { "blocked" } else { "healed" }
+        let sym = if bidirectional { "bidir" } else { "asym" }
+        w.push_trace("partition", 0u64, from.raw, to.raw, sym, "", w.true_ns, fate, "")
+        if active {
+            if bidirectional {
+                w.open_partition_span(from.raw, to.raw, false)
+                w.open_partition_span(to.raw, from.raw, false)
+            } else {
+                let reverse_blocked = w.partitions.is_blocked(to, from)
+                w.open_partition_span(from.raw, to.raw, !reverse_blocked)
+                if reverse_blocked {
+                    w.set_open_partition_asymmetric(to.raw, from.raw, false)
+                }
+            }
+        } else {
+            w.close_partition_span(from.raw, to.raw)
+            if bidirectional {
+                w.close_partition_span(to.raw, from.raw)
+            } else if w.partitions.is_blocked(to, from) {
+                w.set_open_partition_asymmetric(to.raw, from.raw, true)
+            }
+        }
+    }
+    active
+}
+
+priv fn ClusterWorld.open_partition_span(mut w: ClusterWorld, from: u16, to: u16, asymmetric: bool) {
+    for i in 0..w.open_partitions.len() {
+        let sp = w.open_partitions[i]
+        if sp.from == from && sp.to == to {
+            w.open_partitions[i] = OpenPartition { from: sp.from, to: sp.to, start_ns: sp.start_ns, asymmetric }
+            return
+        }
+    }
+    w.open_partitions.push(OpenPartition { from, to, start_ns: w.true_ns, asymmetric })
+}
+
+priv fn ClusterWorld.set_open_partition_asymmetric(mut w: ClusterWorld, from: u16, to: u16, asymmetric: bool) {
+    for i in 0..w.open_partitions.len() {
+        let sp = w.open_partitions[i]
+        if sp.from == from && sp.to == to {
+            w.open_partitions[i] = OpenPartition { from: sp.from, to: sp.to, start_ns: sp.start_ns, asymmetric }
+            return
+        }
+    }
+}
+
+priv fn ClusterWorld.close_partition_span(mut w: ClusterWorld, from: u16, to: u16) {
+    let keep: Vec<OpenPartition> = []
+    for sp in w.open_partitions {
+        if sp.from == from && sp.to == to {
+            w.partition_spans.push(PartitionSpan {
+                from: sp.from,
+                to: sp.to,
+                start_ns: sp.start_ns,
+                end_ns: w.true_ns,
+                asymmetric: sp.asymmetric,
+            })
+        } else {
+            keep.push(sp)
+        }
+    }
+    w.open_partitions = move keep
+}
+
+/// Symmetrically isolates `node` from all peers (Jepsen `partition-one`), healing prior partitions
+/// so the remaining `N - 1` nodes form a connected majority while `node` is isolated.
+pub fn ClusterWorld.isolate_node(mut w: ClusterWorld, node: NodeId) {
+    if node.raw.to_u64() >= w.node_count || w.node_count < 2u64 { return }
+    w.partitions.heal_all()
+    if w.trace_enabled {
+        w.finalize_trace()
+    }
+    w.partitions.isolate(node)
+    w.digest.record(w.step, w.true_ns, DIGEST_PARTITION, node.raw, node.raw, 1u16, 3u64, [])
+    if w.trace_enabled {
+        w.push_trace("partition", 0u64, node.raw, node.raw, "isolate", "", w.true_ns, "isolated", "")
+        for i in 0..w.node_count {
+            let p = i.to_u16()
+            if p != node.raw {
+                w.open_partitions.push(OpenPartition {
+                    from: node.raw,
+                    to: p,
+                    start_ns: w.true_ns,
+                    asymmetric: false,
+                })
+                w.open_partitions.push(OpenPartition {
+                    from: p,
+                    to: node.raw,
+                    start_ns: w.true_ns,
+                    asymmetric: false,
+                })
+            }
+        }
+    }
+}
+
+/// Splits the cluster into a connected minority (`node_count / 2`) vs connected majority
+/// starting at `pivot` (Jepsen `partition-halves`), healing prior partitions first.
+pub fn ClusterWorld.split_partition(mut w: ClusterWorld, pivot: u64) {
+    if w.node_count < 2u64 { return }
+    w.partitions.heal_all()
+    if w.trace_enabled {
+        w.finalize_trace()
+    }
+    w.partitions.split_halves(pivot)
+    let p_u16 = (pivot % w.node_count).to_u16()
+    w.digest.record(w.step, w.true_ns, DIGEST_PARTITION, p_u16, p_u16, 3u16, w.node_count / 2u64, [])
+    if w.trace_enabled {
+        w.push_trace("partition", 0u64, p_u16, p_u16, "halves", "", w.true_ns, "split", "")
+        for i in 0..w.node_count {
+            for j in 0..w.node_count {
+                if i != j && w.partitions.is_blocked(NodeId { raw: i.to_u16() }, NodeId { raw: j.to_u16() }) {
+                    w.open_partitions.push(OpenPartition {
+                        from: i.to_u16(),
+                        to: j.to_u16(),
+                        start_ns: w.true_ns,
+                        asymmetric: false,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Heals every active partition and closes any open partition spans in the trace.
+pub fn ClusterWorld.heal_all_partitions(mut w: ClusterWorld) {
+    w.partitions.heal_all()
+    w.digest.record(w.step, w.true_ns, DIGEST_PARTITION, 0u16, 0u16, 2u16, 0u64, [])
+    if w.trace_enabled {
+        w.push_trace("partition", 0u64, 0u16, 0u16, "heal_all", "", w.true_ns, "healed", "")
+        w.finalize_trace()
+    }
+}
+
+/// Closes any still-open partition intervals at the end of a traced run.
+pub fn ClusterWorld.finalize_trace(mut w: ClusterWorld) {
+    let open = std.mem.replace<Vec<OpenPartition>>(mut w.open_partitions, [])
+    for sp in open {
+        w.partition_spans.push(PartitionSpan {
+            from: sp.from,
+            to: sp.to,
+            start_ns: sp.start_ns,
+            end_ns: w.true_ns,
+            asymmetric: sp.asymmetric,
+        })
+    }
+}
+
+/// Crashes `node`: marks it down, bumps its incarnation (invalidating all pre-crash timers),
+/// executes tape-driven `SimFs` power loss on `disks[node]` only, and schedules a `NodeReboot`.
+pub fn ClusterWorld.crash_node(mut w: ClusterWorld, node: NodeId, reboot_delay_ns: u64, mut t: std.Tape) {
+    let idx = node.raw.to_u64()
+    if idx >= w.node_count || !w.alive[idx] { return }
+    w.alive[idx] = false
+    w.incarnations[idx] = w.incarnations[idx].saturating_add(1u64)
+    w.live_timers.retain(|_tid: u64, owner: u16| -> bool { owner != node.raw })
+    w.disk_mux.with(|mut st: ClusterDiskState| {
+        st.crash_from_tape(idx, mut t)
+    })
+    let reboot_at = w.true_ns.saturating_add(reboot_delay_ns)
+    let _ = w.queue.push(reboot_at, PRIORITY_REBOOT, SimEventBody.NodeReboot { node })
+    w.digest.record(w.step, w.true_ns, DIGEST_NODE_CRASH, node.raw, node.raw, 0u16, reboot_at, [])
+    if w.trace_enabled {
+        w.push_trace("disk_crash", 0u64, node.raw, node.raw, "power_cut", "reboot_at=${reboot_at}", reboot_at, "crashed", "DOWN")
+    }
+}
+
+/// Reboots a crashed `node`: sets `alive[node] = true`, records `DIGEST_NODE_REBOOT`, and appends
+/// a `"node_reboot"` trace event when tracing is enabled. Returns `true` iff the node was down.
+pub fn ClusterWorld.reboot_node(mut w: ClusterWorld, node: NodeId) -> bool {
+    let idx = node.raw.to_u64()
+    if idx >= w.node_count || w.alive[idx] { return false }
+    w.alive[idx] = true
+    w.digest.record(w.step, w.true_ns, DIGEST_NODE_REBOOT, node.raw, node.raw, 0u16, w.incarnations[idx], [])
+    if w.trace_enabled {
+        w.push_trace("node_reboot", 0u64, node.raw, node.raw, "boot", "incarnation=${w.incarnations[idx]}", w.true_ns, "up", "UP")
+    }
+    true
+}
+
+/// Builds a `ClusterSummary` header snapshot for `.bsim.json`.
+pub fn ClusterWorld.summary(w: ClusterWorld, mutant: str, max_steps: u64) -> ClusterSummary {
+    let nodes: Vec<NodeSummary> = Vec.with_capacity<NodeSummary>(w.node_count)
+    for i in 0..w.node_count {
+        let drift = if i < w.clocks.len() { w.clocks[i].drift_ppm } else { 0i32 }
+        nodes.push(NodeSummary { id: i.to_u16(), name: "n${i}", drift_ppm: drift })
+    }
+    let hex = "0x"
+    std.text.push_hex_u64(mut hex, w.swarm.bits(), 16u64)
+    ClusterSummary {
+        nodes: move nodes,
+        swarm_mask_hex: hex,
+        mutant: mutant.clone(),
+        max_steps,
+    }
+}

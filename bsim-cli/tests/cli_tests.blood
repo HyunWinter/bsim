@@ -1,0 +1,152 @@
+/// Pure CLI argument, mutant, exit-code, and artifact validation tests
+/// (run directly on BIR VM with zero host capabilities).
+namespace bsim_cli
+
+priv fn make_nodes(n: u64) -> Vec<bsim.NodeSummary> {
+    let out: Vec<bsim.NodeSummary> = []
+    for i in 0..n {
+        out.push(bsim.NodeSummary { id: i.to_u16(), name: "n${i}" })
+    }
+    out
+}
+
+priv fn make_valid_artifact(scenario: str, mutant: str, node_count: u64, max_steps: u64) -> bsim.ReplayArtifact {
+    bsim.ReplayArtifact {
+        schema: bsim.REPLAY_SCHEMA,
+        scenario: scenario.clone(),
+        suite: "${scenario}_${mutant}",
+        seed: 7u64,
+        bt1_token: "bt1_4_demo_7_0_1",
+        run_digest_blake3: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        failure: bsim.FailureSummary {
+            id: "demo history linearizability",
+            kind: "linearizability",
+            at_step: 12u64,
+            at_ns: 45_000_000u64,
+            detail: "stale read observed",
+        },
+        cluster: bsim.ClusterSummary {
+            nodes: make_nodes(node_count),
+            mutant: mutant.clone(),
+            max_steps,
+        },
+        linear: bsim.LinearSummary {
+            frontier_ns: 40_000_000u64,
+            calls: [],
+        },
+    }
+}
+
+test "CLI parses run, replay, report, and mutants subcommands cleanly" {
+    let run_cmd = cli.parse<Cli>(["run", "raft", "--seed", "42", "--trials", "16", "--mutant", "m3", "--out", "fail.bsim.json"])?
+    assert run_cmd is .Run { scenario: "raft", seed: 42u64, trials: 16u64, mutant: "m3", out: "fail.bsim.json", .. }
+
+    let rep_cmd = cli.parse<Cli>(["replay", "fail.bsim.json", "--repeat", "100"])?
+    assert rep_cmd is .Replay { file: "fail.bsim.json", repeat: 100u64 }
+
+    let html_cmd = cli.parse<Cli>(["report", "fail.bsim.json", "--out", "out.html"])?
+    assert html_cmd is .Report { file: "fail.bsim.json", out: "out.html" }
+
+    let mut_cmd = cli.parse<Cli>(["mutants", "--seed", "7", "--trials", "32"])?
+    assert mut_cmd is .Mutants { seed: 7u64, trials: 32u64 }
+
+    // Mutant parsers accept valid names/aliases and reject unknown or mismatched mutants.
+    assert parse_raft_mutant("none") is .Some(_)
+    assert parse_raft_mutant("m2_commit_prev_term") is .Some(m) && m.commit_prev_term
+    assert parse_raft_mutant("M3") is .None
+    assert parse_raft_mutant("m5") is .None
+    assert parse_wal_mutant("none") is .Some(_)
+    assert parse_wal_mutant("m5_skip_dir_sync") is .Some(w) && w.skip_dir_sync
+    assert parse_wal_mutant("m3") is .None
+    assert parse_wal_mutant("m999") is .None
+}
+
+test "CLI run validation enforces exit code 2 on range limits, unknown mutants, and incompatible raft-fig8 mutants" {
+    // Valid cases
+    assert validate_run_args("wal", 10u64, 4u64, 1u64, "m5") is .Ok(.Wal { muts }) && muts.skip_dir_sync
+    assert validate_run_args("raft", 10u64, 8u64, 3u64, "m3") is .Ok(.Raft { use_fig8: false, effective_nodes: 3u64, warn_fig8_nodes: false, .. })
+    assert validate_run_args("raft-fig8", 10u64, 8u64, 3u64, "none") is .Ok(.Raft { use_fig8: true, effective_nodes: 5u64, warn_fig8_nodes: false, .. })
+    assert validate_run_args("raft-fig8", 10u64, 8u64, 5u64, "m2") is .Ok(.Raft { use_fig8: true, effective_nodes: 5u64, warn_fig8_nodes: false, .. })
+    assert validate_run_args("raft-fig8", 10u64, 8u64, 7u64, "m2_commit_prev_term") is .Ok(.Raft { use_fig8: true, effective_nodes: 5u64, warn_fig8_nodes: true, .. })
+    // `raft --mutant m2` promotes to Figure 8 on 5 nodes and warns if non-default --nodes was passed.
+    assert validate_run_args("raft", 10u64, 8u64, 7u64, "m2") is .Ok(.Raft { use_fig8: true, effective_nodes: 5u64, warn_fig8_nodes: true, .. })
+
+    // Range & flag checks -> EXIT_USAGE (2)
+    assert validate_run_args("raft", 0u64, 8u64, 3u64, "none") is .Err(CliError { code: 2u8, .. })
+    assert validate_run_args("raft", 1u64, 7u64, 3u64, "none") is .Err(CliError { code: 2u8, .. })
+    assert validate_run_args("wal", 1u64, 3u64, 1u64, "none") is .Err(CliError { code: 2u8, .. })
+    assert validate_run_args("raft", 1u64, 8u64, 0u64, "none") is .Err(CliError { code: 2u8, .. })
+    assert validate_run_args("raft", 1u64, 8u64, 65u64, "none") is .Err(CliError { code: 2u8, .. })
+    assert validate_run_args("bogus", 1u64, 8u64, 3u64, "none") is .Err(CliError { code: 2u8, .. })
+    assert validate_run_args("raft", 1u64, 8u64, 3u64, "m5") is .Err(CliError { code: 2u8, .. })
+    assert validate_run_args("wal", 1u64, 8u64, 1u64, "m3") is .Err(CliError { code: 2u8, .. })
+
+    // Incompatible raft-fig8 mutants -> EXIT_USAGE (2)
+    assert validate_run_args("raft-fig8", 4u64, 16u64, 5u64, "m1") is .Err(CliError { code: 2u8, .. })
+    assert validate_run_args("raft-fig8", 4u64, 16u64, 5u64, "m3") is .Err(CliError { code: 2u8, .. })
+    assert validate_run_args("raft-fig8", 4u64, 16u64, 5u64, "m4") is .Err(CliError { code: 2u8, .. })
+    assert validate_run_args("raft-fig8", 4u64, 16u64, 5u64, "m4b") is .Err(CliError { code: 2u8, .. })
+
+    // Positive flag check & capture error classification
+    assert validate_positive_u64("--repeat", 0u64) is .Err(CliError { code: 2u8, .. })
+    assert validate_positive_u64("--repeat", 1u64) is .Ok(())
+    assert classify_capture_err("strict replay drift: draw 3 diverged") == EXIT_VIOLATION
+    assert classify_capture_err("malformed bt1 token at byte 4") == EXIT_IO
+}
+
+test "CLI replay validation rejects malformed bt1_token and bad topologies with exit code 3" {
+    assert validate_replay_artifact(make_valid_artifact("raft", "m3", 3u64, 70u64)) is .Ok(.Raft { node_count: 3u64, max_steps: 70u64, .. })
+    assert validate_replay_artifact(make_valid_artifact("raft-fig8", "m2", 5u64, 40u64)) is .Ok(.RaftFig8 { max_steps: 40u64, .. })
+    assert validate_replay_artifact(make_valid_artifact("wal", "m5", 1u64, 20u64)) is .Ok(.Wal { max_steps: 20u64, .. })
+
+    // Empty or malformed bt1_token -> EXIT_IO (3), never EXIT_VIOLATION (1)
+    let empty_tok = make_valid_artifact("raft", "m3", 3u64, 70u64)
+    empty_tok.bt1_token = ""
+    assert validate_replay_artifact(empty_tok) is .Err(CliError { code: 3u8, .. })
+
+    let bad_tok = make_valid_artifact("raft", "m3", 3u64, 70u64)
+    bad_tok.bt1_token = "bt1_bad_not_a_token"
+    assert validate_replay_artifact(bad_tok) is .Err(CliError { code: 3u8, .. })
+
+    // Empty digest -> EXIT_IO (3)
+    let no_digest = make_valid_artifact("raft", "m3", 3u64, 70u64)
+    no_digest.run_digest_blake3 = ""
+    assert validate_replay_artifact(no_digest) is .Err(CliError { code: 3u8, .. })
+
+    // Bad scenario / topology / max_steps / mutant -> EXIT_IO (3)
+    assert validate_replay_artifact(make_valid_artifact("unknown", "none", 3u64, 40u64)) is .Err(CliError { code: 3u8, .. })
+    assert validate_replay_artifact(make_valid_artifact("raft", "m3", 0u64, 40u64)) is .Err(CliError { code: 3u8, .. })
+    assert validate_replay_artifact(make_valid_artifact("raft", "m3", 65u64, 40u64)) is .Err(CliError { code: 3u8, .. })
+    assert validate_replay_artifact(make_valid_artifact("raft-fig8", "m2", 3u64, 40u64)) is .Err(CliError { code: 3u8, .. })
+    assert validate_replay_artifact(make_valid_artifact("raft-fig8", "m3", 5u64, 40u64)) is .Err(CliError { code: 3u8, .. })
+    assert validate_replay_artifact(make_valid_artifact("wal", "m5", 2u64, 20u64)) is .Err(CliError { code: 3u8, .. })
+    assert validate_replay_artifact(make_valid_artifact("wal", "m5", 1u64, 3u64)) is .Err(CliError { code: 3u8, .. })
+    assert validate_replay_artifact(make_valid_artifact("raft", "m3", 3u64, 7u64)) is .Err(CliError { code: 3u8, .. })
+    assert validate_replay_artifact(make_valid_artifact("wal", "m3", 1u64, 20u64)) is .Err(CliError { code: 3u8, .. })
+}
+
+test "CLI replay match verification catches digest, failure metadata, and frontier_ns mismatches with exit code 1" {
+    let base = make_valid_artifact("raft", "m3", 3u64, 70u64)
+    let same = make_valid_artifact("raft", "m3", 3u64, 70u64)
+    assert verify_replay_match(base, same, 1u64) is .Ok(())
+
+    let bad_digest = make_valid_artifact("raft", "m3", 3u64, 70u64)
+    bad_digest.run_digest_blake3 = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+    assert verify_replay_match(base, bad_digest, 1u64) is .Err(CliError { code: 1u8, .. })
+
+    let bad_step = make_valid_artifact("raft", "m3", 3u64, 70u64)
+    bad_step.failure.at_step = 99u64
+    assert verify_replay_match(base, bad_step, 1u64) is .Err(CliError { code: 1u8, .. })
+
+    let bad_ns = make_valid_artifact("raft", "m3", 3u64, 70u64)
+    bad_ns.failure.at_ns = 99_000_000u64
+    assert verify_replay_match(base, bad_ns, 1u64) is .Err(CliError { code: 1u8, .. })
+
+    let bad_detail = make_valid_artifact("raft", "m3", 3u64, 70u64)
+    bad_detail.failure.detail = "different detail"
+    assert verify_replay_match(base, bad_detail, 1u64) is .Err(CliError { code: 1u8, .. })
+
+    let bad_frontier = make_valid_artifact("raft", "m3", 3u64, 70u64)
+    bad_frontier.linear.frontier_ns = 123u64
+    assert verify_replay_match(base, bad_frontier, 1u64) is .Err(CliError { code: 1u8, .. })
+}

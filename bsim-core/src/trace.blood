@@ -1,0 +1,175 @@
+/// Deterministic counterexample replay artifact schema (`.bsim.json`) shared by CLI, TUI, and HTML viewer.
+namespace bsim
+
+/// Current `.bsim.json` schema version.
+pub const REPLAY_SCHEMA: str = "bsim.replay/v1"
+
+/// Shrinking summary recorded inside a replay artifact.
+@derive(Copy, std.Json, Eq, Show)
+pub struct ShrinkSummary {
+    pub draws_before: u64 = 0u64,
+    pub draws_after: u64 = 0u64,
+    pub steps_before: u64 = 0u64,
+    pub steps_after: u64 = 0u64,
+    pub replays: u64 = 0u64,
+    pub exhausted: bool = false,
+}
+
+/// Failing verdict summary recorded inside a replay artifact.
+@derive(std.Json, Eq, Show)
+pub struct FailureSummary {
+    pub id: str = "",
+    pub kind: str = "",
+    pub at_step: u64 = 0u64,
+    pub at_ns: u64 = 0u64,
+    pub detail: str = "",
+}
+
+/// Per-node metadata recorded in the replay header.
+@derive(std.Json, Eq, Show)
+pub struct NodeSummary {
+    pub id: u16,
+    pub name: str,
+    pub drift_ppm: i32 = 0i32,
+}
+
+/// Cluster topology and fault summary recorded in the replay header.
+@derive(std.Json, Eq, Show)
+pub struct ClusterSummary {
+    pub nodes: Vec<NodeSummary> = [],
+    pub swarm_mask_hex: str = "0x0",
+    pub mutant: str = "none",
+    pub max_steps: u64 = 64u64,
+}
+
+/// One structured timeline event for TUI and HTML rendering.
+@derive(std.Json, Eq, Show)
+pub struct TraceEvent {
+    pub seq: u64,
+    pub step: u64,
+    pub t_ns: u64,
+    pub kind: str,
+    pub msg_id: u64 = 0u64,
+    pub from: u16 = 0u16,
+    pub to: u16 = 0u16,
+    pub tag: str = "",
+    pub summary: str = "",
+    pub deliver_at_ns: u64 = 0u64,
+    pub fate: str = "",
+    pub state_after: str = "",
+}
+
+/// One network partition interval rendered as a shaded band on the timeline.
+@derive(Copy, std.Json, Eq, Show)
+pub struct PartitionSpan {
+    pub from: u16,
+    pub to: u16,
+    pub start_ns: u64,
+    pub end_ns: u64,
+    pub asymmetric: bool = true,
+}
+
+/// One client operation in the Porcupine-style linearizability swimlane.
+@derive(std.Json, Eq, Show)
+pub struct LinearCallRecord {
+    pub id: u64,
+    pub client: u16,
+    pub key: u64,
+    pub invoke_ns: u64,
+    pub return_ns: Option<u64> = .None,
+    pub op: str,
+    pub conflict: bool = false,
+}
+
+/// Linearizability history summary attached to the replay artifact.
+@derive(std.Json, Eq, Show)
+pub struct LinearSummary {
+    pub frontier_ns: u64 = 0u64,
+    pub calls: Vec<LinearCallRecord> = [],
+}
+
+/// Complete single-file deterministic replay artifact (`.bsim.json`).
+/// `schema` has no default so JSON objects omitting `"schema"` are rejected by `decode_artifact`.
+@derive(std.Json, Eq, Show)
+pub struct ReplayArtifact {
+    pub schema: str,
+    pub blood_version: str = "0.0.25",
+    pub scenario: str = "",
+    pub suite: str = "",
+    pub seed: u64 = 0u64,
+    pub campaign_seed: u64 = 0u64,
+    pub trial_attempt: u64 = 0u64,
+    pub bt1_token: str = "",
+    pub run_digest_blake3: str = "",
+    pub shrink: ShrinkSummary = ShrinkSummary {},
+    pub failure: FailureSummary = FailureSummary {},
+    pub cluster: ClusterSummary = ClusterSummary {},
+    pub events: Vec<TraceEvent> = [],
+    pub partitions: Vec<PartitionSpan> = [],
+    pub linear: LinearSummary = LinearSummary {},
+}
+
+/// Populates `campaign_seed`, `trial_attempt`, and `shrink` metadata from a `verify.TapeWitness`.
+pub fn ReplayArtifact.with_witness(mut art: ReplayArtifact, tw: verify.TapeWitness) {
+    let prev_steps_before = art.shrink.steps_before
+    art.shrink = ShrinkSummary {
+        draws_before: tw.shrink.draws_before,
+        draws_after: tw.shrink.draws_after,
+        steps_before: prev_steps_before,
+        steps_after: match tw.origin {
+            .Trial { steps: .Some(s), .. } => s,
+            .Trial { steps: .None, .. } | .CampaignEnd { .. } => art.failure.at_step,
+        },
+        replays: tw.shrink.replays,
+        exhausted: tw.shrink.stopped,
+    }
+    match tw.origin {
+        .Trial { attempt, campaign_seed, .. } => {
+            art.campaign_seed = campaign_seed
+            art.trial_attempt = attempt
+        },
+        .CampaignEnd { seed, attempted } => {
+            art.campaign_seed = seed
+            art.trial_attempt = attempted
+        },
+    }
+}
+
+/// Serializes `artifact` to compact JSON.
+pub fn encode_artifact(artifact: ReplayArtifact) -> str {
+    std.json.encode<ReplayArtifact>(artifact)
+}
+
+/// Serializes `artifact` to pretty-printed JSON.
+pub fn encode_artifact_pretty(artifact: ReplayArtifact) -> str {
+    std.json.encode_pretty_with<ReplayArtifact>(artifact, std.json.PrettyOptions { indent: 2u64, max_output: 0u64 })
+}
+
+/// Parses a `.bsim.json` payload back into a `ReplayArtifact` and validates schema & semantic invariants.
+pub fn decode_artifact(text: str) -> ReplayArtifact fails { std.json.Bad } {
+    let art = std.json.decode<ReplayArtifact>(text)?
+    if art.schema != REPLAY_SCHEMA {
+        fail std.json.Bad { at: 0u64, field: .Some("schema"), expected: REPLAY_SCHEMA, found: .Str }
+    }
+    if art.cluster.nodes.len() > MAX_CLUSTER_NODES {
+        fail std.json.Bad { at: 0u64, field: .Some("cluster.nodes"), expected: "<= 64 nodes", found: .OpenList }
+    }
+    let seen_nodes = std.Set.new<u16>()
+    for nd in art.cluster.nodes {
+        if seen_nodes.contains(nd.id) {
+            fail std.json.Bad { at: 0u64, field: .Some("cluster.nodes.id"), expected: "unique node id", found: .Number }
+        }
+        seen_nodes.insert(nd.id)
+    }
+    for p in art.partitions {
+        if p.end_ns < p.start_ns {
+            fail std.json.Bad { at: 0u64, field: .Some("partitions.end_ns"), expected: "end_ns >= start_ns", found: .Number }
+        }
+    }
+    for c in art.linear.calls {
+        if c.return_ns is .Some(rt) && rt < c.invoke_ns {
+            fail std.json.Bad { at: 0u64, field: .Some("linear.calls.return_ns"), expected: "return_ns >= invoke_ns", found: .Number }
+        }
+    }
+    art
+}

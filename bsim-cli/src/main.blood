@@ -1,0 +1,518 @@
+/// Command-line interface for `bsim`: `run`, `replay`, `report`, and `mutants`.
+namespace bsim_cli
+
+/// Exit codes:
+/// - `0`: pass / verified OK
+/// - `1`: safety or linearizability violation found (or replay determinism/violation mismatch)
+/// - `2`: invalid CLI usage, scenario, mutant, or parameter range
+/// - `3`: host I/O, UTF-8, or malformed `.bsim.json` artifact error
+priv const EXIT_OK: u8 = 0u8
+priv const EXIT_VIOLATION: u8 = 1u8
+priv const EXIT_USAGE: u8 = 2u8
+priv const EXIT_IO: u8 = 3u8
+
+/// Top-level CLI subcommands derived via `std.cli.Command`.
+@derive(cli.Command)
+@cli.Command(
+    name: "bsim",
+    version: "0.1.0",
+    about: "Deterministic distributed simulator and linearizability verification workbench",
+)
+pub enum Cli {
+    /// Run a seeded verification campaign (`raft`, `raft-fig8`, or `wal`) and optionally emit `.bsim.json` on failure.
+    Run {
+        @cli.Command(positional: true)
+        scenario: str,
+        seed: u64 = 1u64,
+        trials: u64 = 64u64,
+        max_steps: u64 = 48u64,
+        shrink_replays: u64 = 128u64,
+        nodes: u64 = 3u64,
+        mutant: str = "none",
+        out: str = "",
+    },
+    /// Strictly replay a saved `.bsim.json` artifact and verify bit-identical BLAKE3 RunDigest and failure match.
+    Replay {
+        @cli.Command(positional: true)
+        file: str,
+        repeat: u64 = 1u64,
+    },
+    /// Generate an offline single-file HTML/SVG timeline report from a `.bsim.json` artifact.
+    Report {
+        @cli.Command(positional: true)
+        file: str,
+        out: str = "report.html",
+    },
+    /// Execute the built-in mutation suite (M1–M7) and report fail-first detection status.
+    Mutants {
+        seed: u64 = 1u64,
+        trials: u64 = 300u64,
+    },
+}
+
+priv struct CliError {
+    priv code: u8,
+    priv msg: str,
+}
+
+@derive(Copy)
+priv enum ValidatedRun {
+    Wal { muts: bsim.wal.Mutants },
+    Raft { muts: bsim.raft.Mutants, use_fig8: bool, effective_nodes: u64, warn_fig8_nodes: bool },
+}
+
+@derive(Copy)
+priv enum ValidatedReplay {
+    Wal { muts: bsim.wal.Mutants, max_steps: u64 },
+    RaftFig8 { muts: bsim.raft.Mutants, max_steps: u64 },
+    Raft { node_count: u64, muts: bsim.raft.Mutants, max_steps: u64 },
+}
+
+priv fn parse_raft_mutant(name: str) -> Option<bsim.raft.Mutants> {
+    if name == "none" { .Some(bsim.raft.Mutants.none()) }
+    else if name == "m1" || name == "m1_skip_vote_fsync" { .Some(bsim.raft.Mutants { skip_vote_fsync: true }) }
+    else if name == "m2" || name == "m2_commit_prev_term" { .Some(bsim.raft.Mutants { commit_prev_term: true }) }
+    else if name == "m3" || name == "m3_stale_local_read" { .Some(bsim.raft.Mutants { stale_local_read: true }) }
+    else if name == "m4" || name == "m4_stale_snapshot_apply" { .Some(bsim.raft.Mutants { stale_snapshot_apply: true }) }
+    else if name == "m4b" || name == "m4b_single_node_write" { .Some(bsim.raft.Mutants { single_node_write: true }) }
+    else { .None }
+}
+
+priv fn parse_wal_mutant(name: str) -> Option<bsim.wal.Mutants> {
+    if name == "none" { .Some(bsim.wal.Mutants.none()) }
+    else if name == "m5" || name == "m5_skip_dir_sync" { .Some(bsim.wal.Mutants { skip_dir_sync: true }) }
+    else if name == "m6" || name == "m6_skip_crc_check" { .Some(bsim.wal.Mutants { skip_crc_check: true }) }
+    else if name == "m7" || name == "m7_retry_sync_after_eio" { .Some(bsim.wal.Mutants { retry_sync_after_eio: true }) }
+    else { .None }
+}
+
+priv fn validate_positive_u64(flag: str, value: u64) -> Result<(), CliError> {
+    if value < 1u64 {
+        .Err(CliError { code: EXIT_USAGE, msg: "invalid ${flag} ${value} (must be >= 1)" })
+    } else {
+        .Ok(())
+    }
+}
+
+priv fn validate_run_args(
+    scenario: str,
+    trials: u64,
+    max_steps: u64,
+    nodes: u64,
+    mutant: str,
+) -> Result<ValidatedRun, CliError> {
+    if validate_positive_u64("--trials", trials) is .Err(e) {
+        return .Err(e)
+    }
+    if nodes < 1u64 || nodes > bsim.MAX_CLUSTER_NODES {
+        return .Err(CliError {
+            code: EXIT_USAGE,
+            msg: "invalid --nodes ${nodes} (must be in 1..=${bsim.MAX_CLUSTER_NODES})",
+        })
+    }
+    if scenario == "wal" {
+        if max_steps < 4u64 {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                msg: "invalid --max-steps ${max_steps} for wal (must be >= 4)",
+            })
+        }
+        let .Some(muts) = parse_wal_mutant(mutant) else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                msg: "unknown wal mutant '${mutant}' (expected: none, m5, m6, m7)",
+            })
+        }
+        .Ok(.Wal { muts })
+    } else if scenario == "raft" || scenario == "raft-fig8" {
+        if max_steps < 8u64 {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                msg: "invalid --max-steps ${max_steps} for ${scenario} (must be >= 8)",
+            })
+        }
+        let .Some(muts) = parse_raft_mutant(mutant) else {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                msg: "unknown raft mutant '${mutant}' (expected: none, m1, m2, m3, m4, m4b)",
+            })
+        }
+        if scenario == "raft-fig8" && mutant != "none" && !muts.commit_prev_term {
+            return .Err(CliError {
+                code: EXIT_USAGE,
+                msg: "incompatible mutant '${mutant}' for raft-fig8 (raft-fig8 only supports 'none' or 'm2')",
+            })
+        }
+        let use_fig8 = scenario == "raft-fig8" || muts.commit_prev_term
+        let effective_nodes = if use_fig8 { 5u64 } else { nodes }
+        let warn_fig8_nodes = use_fig8 && nodes != 5u64 && nodes != 3u64
+        .Ok(.Raft { muts, use_fig8, effective_nodes, warn_fig8_nodes })
+    } else {
+        .Err(CliError {
+            code: EXIT_USAGE,
+            msg: "unknown scenario '${scenario}' (expected 'raft', 'raft-fig8', or 'wal')",
+        })
+    }
+}
+
+priv fn classify_capture_err(why: str) -> u8 {
+    if why.contains("strict replay drift") { EXIT_VIOLATION } else { EXIT_IO }
+}
+
+priv fn validate_replay_artifact(art: bsim.ReplayArtifact) -> Result<ValidatedReplay, CliError> {
+    if art.scenario != "raft" && art.scenario != "raft-fig8" && art.scenario != "wal" {
+        return .Err(CliError {
+            code: EXIT_IO,
+            msg: "malformed artifact: unsupported scenario '${art.scenario}' (expected 'raft', 'raft-fig8', or 'wal')",
+        })
+    }
+    if art.run_digest_blake3.is_empty() {
+        return .Err(CliError {
+            code: EXIT_IO,
+            msg: "malformed artifact: empty run_digest_blake3",
+        })
+    }
+    if art.bt1_token.is_empty() {
+        return .Err(CliError {
+            code: EXIT_IO,
+            msg: "malformed artifact: invalid bt1_token (empty)",
+        })
+    }
+    let _ = try { std.tape.decode_token(art.bt1_token)? } catch {
+        std.Malformed { at } => {
+            return .Err(CliError {
+                code: EXIT_IO,
+                msg: "malformed artifact: invalid bt1_token at byte ${at}",
+            })
+        },
+        std.Overflow { .. } => {
+            return .Err(CliError {
+                code: EXIT_IO,
+                msg: "malformed artifact: invalid bt1_token (overflow)",
+            })
+        },
+    }
+    let min_steps: u64 = if art.scenario == "wal" { 4u64 } else { 8u64 }
+    let max_steps = art.cluster.max_steps
+    if max_steps < min_steps {
+        return .Err(CliError {
+            code: EXIT_IO,
+            msg: "malformed artifact: invalid cluster.max_steps ${max_steps} (must be >= ${min_steps})",
+        })
+    }
+    let node_count = art.cluster.nodes.len()
+    if art.scenario == "wal" {
+        if node_count != 1u64 {
+            return .Err(CliError {
+                code: EXIT_IO,
+                msg: "malformed artifact: wal requires 1 cluster.nodes entry, got ${node_count}",
+            })
+        }
+        let .Some(muts) = parse_wal_mutant(art.cluster.mutant) else {
+            return .Err(CliError {
+                code: EXIT_IO,
+                msg: "malformed artifact: unknown wal mutant '${art.cluster.mutant}'",
+            })
+        }
+        .Ok(.Wal { muts, max_steps })
+    } else if art.scenario == "raft-fig8" {
+        if node_count != 5u64 {
+            return .Err(CliError {
+                code: EXIT_IO,
+                msg: "malformed artifact: raft-fig8 requires 5 cluster.nodes, got ${node_count}",
+            })
+        }
+        let .Some(muts) = parse_raft_mutant(art.cluster.mutant) else {
+            return .Err(CliError {
+                code: EXIT_IO,
+                msg: "malformed artifact: unknown raft mutant '${art.cluster.mutant}'",
+            })
+        }
+        if art.cluster.mutant != "none" && !muts.commit_prev_term {
+            return .Err(CliError {
+                code: EXIT_IO,
+                msg: "malformed artifact: incompatible raft-fig8 mutant '${art.cluster.mutant}' (expected: none, m2)",
+            })
+        }
+        .Ok(.RaftFig8 { muts, max_steps })
+    } else {
+        if node_count < 1u64 || node_count > bsim.MAX_CLUSTER_NODES {
+            return .Err(CliError {
+                code: EXIT_IO,
+                msg: "malformed artifact: invalid raft cluster.nodes length ${node_count} (must be in 1..=${bsim.MAX_CLUSTER_NODES})",
+            })
+        }
+        let .Some(muts) = parse_raft_mutant(art.cluster.mutant) else {
+            return .Err(CliError {
+                code: EXIT_IO,
+                msg: "malformed artifact: unknown raft mutant '${art.cluster.mutant}'",
+            })
+        }
+        .Ok(.Raft { node_count, muts, max_steps })
+    }
+}
+
+priv fn verify_replay_match(
+    expected: bsim.ReplayArtifact,
+    got: bsim.ReplayArtifact,
+    run_index: u64,
+) -> Result<(), CliError> {
+    if got.run_digest_blake3 != expected.run_digest_blake3 {
+        return .Err(CliError {
+            code: EXIT_VIOLATION,
+            msg: "DETERMINISM MISMATCH on run ${run_index}: expected ${expected.run_digest_blake3}, got ${got.run_digest_blake3}",
+        })
+    }
+    if got.failure.kind != expected.failure.kind
+        || got.failure.id != expected.failure.id
+        || got.failure.at_step != expected.failure.at_step
+        || got.failure.at_ns != expected.failure.at_ns
+        || got.failure.detail != expected.failure.detail
+    {
+        return .Err(CliError {
+            code: EXIT_VIOLATION,
+            msg: "VIOLATION MISMATCH on run ${run_index}: expected (id=${expected.failure.id}, kind=${expected.failure.kind}, step=${expected.failure.at_step}, ns=${expected.failure.at_ns}, detail=${expected.failure.detail}), got (id=${got.failure.id}, kind=${got.failure.kind}, step=${got.failure.at_step}, ns=${got.failure.at_ns}, detail=${got.failure.detail})",
+        })
+    }
+    if got.linear.frontier_ns != expected.linear.frontier_ns {
+        return .Err(CliError {
+            code: EXIT_VIOLATION,
+            msg: "LINEARIZABILITY FRONTIER MISMATCH on run ${run_index}: expected frontier_ns=${expected.linear.frontier_ns}, got ${got.linear.frontier_ns}",
+        })
+    }
+    .Ok(())
+}
+
+priv fn write_line(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out("${line}\n")?
+}
+
+priv fn write_captured_violation(
+    move captured: Result<bsim.ReplayArtifact, str>,
+    tw: verify.TapeWitness,
+    out_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    match move captured {
+        .Ok(art) => {
+            if art.failure.id.is_empty() {
+                std.sys.Stdio.eprintln("trace capture mismatch: replay of failing token produced no violation; '${out_path}' not written")
+                return EXIT_VIOLATION
+            }
+            art.with_witness(tw)
+            let pretty = bsim.encode_artifact_pretty(art)
+            std.sys.Fs.write(out_path, std.bytes.of_str(pretty))?
+            write_line("saved replay artifact: ${out_path}")?
+            EXIT_VIOLATION
+        },
+        .Err(why) => {
+            std.sys.Stdio.eprintln("trace capture error: ${why}")
+            classify_capture_err(why)
+        },
+    }
+}
+
+priv fn cmd_run(
+    scenario: str,
+    seed: u64,
+    trials: u64,
+    max_steps: u64,
+    shrink_replays: u64,
+    nodes: u64,
+    mutant: str,
+    out_path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let plan = match validate_run_args(scenario, trials, max_steps, nodes, mutant) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.msg)
+            return e.code
+        },
+    }
+    let opts = verify.CampaignOptions { seed, trials, max_steps, shrink_replays }
+    match plan {
+        .Wal { muts } => {
+            let proof = bsim.wal.run_campaign("wal_${mutant}", muts, opts)
+            match proof {
+                .Sampled { accepted, rejected, .. } => {
+                    write_line("OK wal (${mutant}): ${accepted} trials accepted, ${rejected} rejected")?
+                    EXIT_OK
+                },
+                .Violated { id, detail, witness, .. } => {
+                    std.sys.Stdio.eprintln("VIOLATED ${id.text()}: ${detail}")
+                    if witness is .Tape { witness: tw } && tw.origin is .Trial { token: .Some(tok), .. } {
+                        std.sys.Stdio.eprintln("replay token: ${tok}")
+                        if !out_path.is_empty() {
+                            return write_captured_violation(bsim.wal.capture_trace_from_token(muts, max_steps, tok), tw, out_path)?
+                        }
+                    } else if !out_path.is_empty() {
+                        std.sys.Stdio.eprintln("warning: violation carried no replayable tape token; '${out_path}' not written")
+                    }
+                    EXIT_VIOLATION
+                },
+                .Proved { .. } => {
+                    write_line("PROVED wal (${mutant})")?
+                    EXIT_OK
+                },
+                .Bounded { states, .. } => {
+                    std.sys.Stdio.eprintln("BOUNDED wal at ${states} states")
+                    EXIT_VIOLATION
+                },
+                .Unknown { detail, .. } => {
+                    std.sys.Stdio.eprintln("UNKNOWN wal: ${detail}")
+                    EXIT_VIOLATION
+                },
+            }
+        },
+        .Raft { muts, use_fig8, effective_nodes, warn_fig8_nodes } => {
+            if warn_fig8_nodes {
+                std.sys.Stdio.eprintln("note: raft-fig8 runs on 5 nodes (ignoring --nodes ${nodes})")
+            }
+            let label_scen = if use_fig8 { "raft-fig8" } else { "raft" }
+            let suite_name = if use_fig8 { "raft-fig8_${mutant}" } else { "raft_${mutant}" }
+            let proof = if use_fig8 {
+                bsim.raft.run_figure8_campaign(suite_name, muts, opts)
+            } else {
+                bsim.raft.run_campaign(suite_name, effective_nodes, muts, opts)
+            }
+            match proof {
+                .Sampled { accepted, rejected, .. } => {
+                    write_line("OK ${label_scen} (${effective_nodes}n, ${mutant}): ${accepted} trials accepted, ${rejected} rejected")?
+                    EXIT_OK
+                },
+                .Violated { id, detail, witness, .. } => {
+                    std.sys.Stdio.eprintln("VIOLATED ${id.text()}: ${detail}")
+                    if witness is .Tape { witness: tw } && tw.origin is .Trial { token: .Some(tok), .. } {
+                        std.sys.Stdio.eprintln("replay token: ${tok}")
+                        if !out_path.is_empty() {
+                            let captured = if use_fig8 {
+                                bsim.raft.capture_figure8_trace_from_token(muts, max_steps, tok)
+                            } else {
+                                bsim.raft.capture_trace_from_token(effective_nodes, muts, max_steps, tok)
+                            }
+                            return write_captured_violation(move captured, tw, out_path)?
+                        }
+                    } else if !out_path.is_empty() {
+                        std.sys.Stdio.eprintln("warning: violation carried no replayable tape token; '${out_path}' not written")
+                    }
+                    EXIT_VIOLATION
+                },
+                .Proved { .. } => {
+                    write_line("PROVED ${label_scen}")?
+                    EXIT_OK
+                },
+                .Bounded { states, .. } => {
+                    std.sys.Stdio.eprintln("BOUNDED ${label_scen} at ${states} states")
+                    EXIT_VIOLATION
+                },
+                .Unknown { detail, .. } => {
+                    std.sys.Stdio.eprintln("UNKNOWN ${label_scen}: ${detail}")
+                    EXIT_VIOLATION
+                },
+            }
+        },
+    }
+}
+
+priv fn cmd_replay(file: str, repeat: u64) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    if validate_positive_u64("--repeat", repeat) is .Err(e) {
+        std.sys.Stdio.eprintln(e.msg)
+        return e.code
+    }
+    let text = std.sys.Fs.read_text(file)?
+    let art = bsim.decode_artifact(text)?
+    let plan = match validate_replay_artifact(art) {
+        .Ok(v) => v,
+        .Err(e) => {
+            std.sys.Stdio.eprintln(e.msg)
+            return e.code
+        },
+    }
+
+    for k in 0..repeat {
+        let replayed = match plan {
+            .Wal { muts, max_steps } =>
+                bsim.wal.capture_trace_from_token(muts, max_steps, art.bt1_token),
+            .RaftFig8 { muts, max_steps } =>
+                bsim.raft.capture_figure8_trace_from_token(muts, max_steps, art.bt1_token),
+            .Raft { node_count, muts, max_steps } =>
+                bsim.raft.capture_trace_from_token(node_count, muts, max_steps, art.bt1_token),
+        }
+        match move replayed {
+            .Err(why) => {
+                std.sys.Stdio.eprintln("REPLAY REFUSED (run ${k + 1u64}/${repeat}): ${why}")
+                return EXIT_VIOLATION
+            },
+            .Ok(got) => {
+                if verify_replay_match(art, got, k + 1u64) is .Err(e) {
+                    std.sys.Stdio.eprintln(e.msg)
+                    return e.code
+                }
+            },
+        }
+    }
+    write_line("REPLAY OK (${repeat}/${repeat} bit-identical BLAKE3 ${art.run_digest_blake3})")?
+    EXIT_OK
+}
+
+priv fn cmd_report(file: str, out_path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    let text = std.sys.Fs.read_text(file)?
+    let art = bsim.decode_artifact(text)?
+    let html = bsim.render_html_report(art)
+    std.sys.Fs.write(out_path, std.bytes.of_str(html))?
+    write_line("wrote offline timeline report: ${out_path} (${html.len()} bytes)")?
+    EXIT_OK
+}
+
+priv fn cmd_mutants(seed: u64, trials: u64) -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if validate_positive_u64("--trials", trials) is .Err(e) {
+        std.sys.Stdio.eprintln(e.msg)
+        return e.code
+    }
+    let raft_opts = verify.CampaignOptions { seed, trials, max_steps: 70u64, shrink_replays: 48u64 }
+    let fig8_opts = verify.CampaignOptions { seed, trials, max_steps: 40u64, shrink_replays: 32u64 }
+    let wal_opts = verify.CampaignOptions { seed, trials, max_steps: 20u64, shrink_replays: 48u64 }
+    let checks: Vec<verify.BreakVerdict> = [
+        verify.breaks("M1_skip_vote_fsync", bsim.raft.run_campaign("m1", 3u64, bsim.raft.Mutants { skip_vote_fsync: true }, raft_opts), kind: .Some(.Custom("election_safety"))),
+        verify.breaks("M2_commit_prev_term_5n", bsim.raft.run_figure8_campaign("m2", bsim.raft.Mutants { commit_prev_term: true }, fig8_opts), kind: .Some(.Custom("leader_completeness"))),
+        verify.breaks("M3_stale_local_read", bsim.raft.run_campaign("m3", 3u64, bsim.raft.Mutants { stale_local_read: true }, raft_opts), kind: .Some(.Linearizability)),
+        verify.breaks("M4_stale_snapshot_apply", bsim.raft.run_campaign("m4", 3u64, bsim.raft.Mutants { stale_snapshot_apply: true }, raft_opts), kind: .Some(.Custom("state_machine_safety"))),
+        verify.breaks("M4b_single_node_write", bsim.raft.run_campaign("m4b", 3u64, bsim.raft.Mutants { single_node_write: true }, raft_opts), kind: .Some(.Linearizability)),
+        verify.breaks("M5_skip_dir_sync", bsim.wal.run_campaign("m5", bsim.wal.Mutants { skip_dir_sync: true }, wal_opts), op: .Some("wal"), kind: .Some(.Custom("durability"))),
+        verify.breaks("M6_skip_crc_check", bsim.wal.run_campaign("m6", bsim.wal.Mutants { skip_crc_check: true }, wal_opts), op: .Some("wal"), kind: .Some(.Custom("atomicity"))),
+        verify.breaks("M7_retry_sync_after_eio", bsim.wal.run_campaign("m7", bsim.wal.Mutants { retry_sync_after_eio: true }, wal_opts), op: .Some("wal"), kind: .Some(.Custom("durability"))),
+    ]
+    for chk in checks {
+        write_line(chk.render())?
+    }
+    match verify.all_break(checks) {
+        .Ok(n) => {
+            write_line("ALL ${n} MUTANTS CAUGHT")?
+            EXIT_OK
+        },
+        .Err(why) => {
+            std.sys.Stdio.eprintln("MUTANT SURVIVED: ${why}")
+            EXIT_VIOLATION
+        },
+    }
+}
+
+/// Program entry point (`bsim run | replay | report | mutants`).
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let argv = std.os.args()
+    let cmd = try { cli.parse<Cli>(argv)? } catch {
+        u => return cli.report(move u),
+    }
+    try {
+        match cmd {
+            .Run { scenario, seed, trials, max_steps, shrink_replays, nodes, mutant, out } =>
+                cmd_run(scenario, seed, trials, max_steps, shrink_replays, nodes, mutant, out)?,
+            .Replay { file, repeat } => cmd_replay(file, repeat)?,
+            .Report { file, out } => cmd_report(file, out)?,
+            .Mutants { seed, trials } => cmd_mutants(seed, trials)?,
+        }
+    } catch {
+        std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("io error: ${path}"); EXIT_IO },
+        std.Malformed { at } => { std.sys.Stdio.eprintln("invalid utf-8 in input file at byte ${at}"); EXIT_IO },
+        std.json.Bad { at, expected, .. } => { std.sys.Stdio.eprintln("malformed .bsim.json artifact at byte ${at} (expected ${expected})"); EXIT_IO },
+    }
+}
